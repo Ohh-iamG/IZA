@@ -292,10 +292,10 @@ async function callGeminiGenerate(
   const ai = getGeminiClient();
   if (!ai) return null;
 
-  // Use models with separate quota counters, avoiding single-model 429 blocks
+  // Use supported Gemini models
   const models = options?.preferredModels && options.preferredModels.length > 0
     ? options.preferredModels
-    : ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-3.8-flash'];
+    : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
 
   for (const model of models) {
     try {
@@ -371,7 +371,29 @@ function applyContractions(text: string, enabled: boolean): string {
     .replace(/\bI have\b/g, "I've");
 }
 
-function synthesizeKnowledgeSnippet(matches: KnowledgeMatch[], query: string, maxChars: number = 420): string {
+function formatSnippetForSpeech(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\s*->\s*|\s*→\s*/g, ' to ')
+    .replace(/\s*<\s*/g, ' under ')
+    .replace(/[*_`#>]/g, ' ')
+    .replace(/\b[A-Z0-9_]{3,}\.(md|txt|json|csv|pdf)\b/gi, '')
+    .replace(/§\s*\d+(?:\s*\/\s*\d+)?/g, '')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s+[-•]\s+/g, ', ')
+    .replace(/^\s*[-•]\s+/gm, '')
+    .replace(/\s*[—–]\s*/g, ': ')
+    .replace(/\s*;\s*/g, '. ')
+    .replace(/\.\s*,/g, ';')
+    .replace(/\s+([:;.,!?])/g, '$1')
+    .replace(/\.{2,}/g, '.')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function synthesizeKnowledgeSnippet(matches: KnowledgeMatch[], query: string, maxChars: number = 340): string {
   if (!matches || matches.length === 0) return '';
   const queryWords = query
     .toLowerCase()
@@ -379,13 +401,11 @@ function synthesizeKnowledgeSnippet(matches: KnowledgeMatch[], query: string, ma
     .filter((w) => w.length >= 3);
 
   const primary = matches[0];
-  const rawBody = primary.content
-    .replace(/[*_`#>]/g, ' ')
-    .replace(/\s-\s+/g, '; ')
-    .replace(/\s+([:;.,!?])/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const sentences = rawBody.split(/(?<=[.!?])\s+/).filter((s) => s.length > 10);
+  const rawBody = formatSnippetForSpeech(primary.content);
+  const sentences = rawBody
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 12 && !/^(==|PART\s+\d+|SECTION\s+\d+|RULE:|CORE PRINCIPLE:)/i.test(s));
 
   let chosen: string[] = [];
   if (sentences.length > 0) {
@@ -399,17 +419,48 @@ function synthesizeKnowledgeSnippet(matches: KnowledgeMatch[], query: string, ma
     });
     scoredSentences.sort((a, b) => b.hit - a.hit);
     for (const item of scoredSentences.slice(0, 3)) {
-      if ((chosen.join(' ') + ' ' + item.s).length <= maxChars) {
+      const candidate = chosen.length > 0 ? `${chosen.join(' ')} ${item.s}` : item.s;
+      if (candidate.length <= maxChars) {
         chosen.push(item.s);
       }
     }
   }
 
-  let excerpt = chosen.join(' ').trim() || rawBody.slice(0, maxChars).trim();
-  if (excerpt.length >= maxChars && !/[.!?]$/.test(excerpt)) {
-    excerpt += '...';
+  let excerpt = chosen.join(' ').trim();
+  if (!excerpt) {
+    const clipped = rawBody.slice(0, maxChars);
+    const lastSpace = clipped.lastIndexOf(' ');
+    excerpt = (lastSpace > 40 ? clipped.slice(0, lastSpace) : clipped).trim();
+    if (excerpt && !/[.!?]$/.test(excerpt)) excerpt += '.';
   }
   return excerpt;
+}
+
+function isNaturalSmallTalkOrMeta(clean: string): boolean {
+  if (!clean) return true;
+  if (
+    /^(hi|hey|hello|g'?day|yo|morning|good morning|afternoon|good afternoon|evening|good evening|howdy)\b/.test(clean) &&
+    clean.split(/\s+/).length <= 10
+  ) {
+    return true;
+  }
+  if (
+    /(how are you|how's it going|hows it going|how is your morning|how's your morning|how is your day|how's your day|how are things|are you there|can you hear me|you there|what's up|whats up|you good)/.test(clean)
+  ) {
+    return true;
+  }
+  if (
+    /(speaking prompts|reading prompts|sound like a robot|too robotic|talk naturally|speak naturally|talk normal|speak normally|not naturally|stop reading)/.test(clean)
+  ) {
+    return true;
+  }
+  if (/^(thanks|thank you|cheers|appreciate it|cool|nice|ok|okay|alright|got it|sounds good|fair enough|no worries|sweet)\b/.test(clean) && clean.split(/\s+/).length <= 6) {
+    return true;
+  }
+  if (/^(stop|not now|later|leave it|never mind|nevermind|drop it|cancel|quiet)\b/.test(clean) && clean.split(/\s+/).length <= 5) {
+    return true;
+  }
+  return false;
 }
 
 function generateSovereignCompanionResponse(
@@ -441,35 +492,104 @@ function generateSovereignCompanionResponse(
     return formatted;
   };
 
-  // 1. Direct question / document-grounded recall (Prioritise fed specifications & memories)
-  if (matchedKnowledge && matchedKnowledge.length > 0 && clean.length > 3) {
+  // 1. Meta-corrections when user tells IZA she sounds stiff or prompt-like
+  if (/(speaking prompts|reading prompts|sound like a robot|too robotic|talk naturally|speak naturally|talk normal|speak normally|not naturally|stop reading)/.test(clean)) {
+    const reply = pickNonRepeating(
+      [
+        "Fair call. I'll drop the stiff notes and just talk normally. What's on your mind?",
+        "Heard you. No reading from notes—let's just have a normal conversation. What are you up to?",
+        "Point taken. I'll keep it straightforward and natural. Where do you want to start?",
+      ],
+      recentPatterns.recentOpenings
+    );
+    return finalize(reply);
+  }
+
+  // 2. Dismissals / pause requests (Proactive Engine: obey immediately without nagging)
+  if (/^(stop|not now|later|leave it|never mind|nevermind|drop it|cancel|quiet)\b/.test(clean) && clean.split(/\s+/).length <= 5) {
+    return finalize(
+      pickNonRepeating(["All good, leaving it there.", "No worries, dropped.", "Got it—moving on."], recentPatterns.recentAcknowledgements)
+    );
+  }
+
+  // 3. Conversational greetings, morning/day small talk, presence checks & thanks
+  if (/(how are you|how's it going|hows it going|how is your morning|how's your morning|how is your day|how's your day|how are things)/.test(clean)) {
+    const reply = pickNonRepeating(
+      [
+        "Good so far, nice and quiet. How's yours starting out?",
+        "Pretty steady today. What's on your plate?",
+        "All good here. How are things looking on your end?",
+        "Going well, thanks for asking. What's happening with you today?",
+      ],
+      recentPatterns.recentOpenings
+    );
+    return finalize(reply);
+  }
+
+  if (clean.includes('are you there') || clean.includes('can you hear me') || /^(you there|hello\??)$/.test(clean)) {
+    return finalize(
+      pickNonRepeating(
+        ["Yeah, I'm here—loud and clear.", "Yep, hearing you fine. Go ahead.", "Right here. What's up?"],
+        recentPatterns.recentOpenings
+      )
+    );
+  }
+
+  if (
+    /^(hi|hey|hello|g'?day|yo|morning|good morning|afternoon|good afternoon|evening|good evening|howdy)\b/.test(clean) &&
+    clean.split(/\s+/).length <= 10
+  ) {
+    const open = pickNonRepeating(
+      [
+        "Hey. What's on your mind?",
+        "Morning—how's things?",
+        "Hey, I'm listening. What's happening?",
+        "Good to hear you. What are we looking at?",
+      ],
+      recentPatterns.recentOpenings
+    );
+    return finalize(open);
+  }
+
+  if (/^(thanks|thank you|cheers|appreciate it|cool|nice|ok|okay|alright|got it|sounds good|fair enough|no worries|sweet)\b/.test(clean) && clean.split(/\s+/).length <= 6) {
+    return finalize(
+      pickNonRepeating(["No worries.", "Anytime.", "Sounds good.", "Yeah, all set."], recentPatterns.recentAcknowledgements)
+    );
+  }
+
+  // 4. Document & Personal Memory Recall (only when NOT small talk, and spoken in clean human prose)
+  if (!isNaturalSmallTalkOrMeta(clean) && matchedKnowledge && matchedKnowledge.length > 0 && clean.length > 3) {
     const top = matchedKnowledge[0];
-    const maxChars = lengthMode === 'minimal' ? 210 : lengthMode === 'detailed' ? 620 : 380;
+    const maxChars = lengthMode === 'minimal' ? 200 : lengthMode === 'detailed' ? 520 : 340;
     const excerpt = synthesizeKnowledgeSnippet(matchedKnowledge, userText, maxChars);
 
     if (excerpt) {
-      const citation = citeDocs ? ` (${top.sourceChunk})` : '';
       let reply = excerpt;
 
       if (top.isOldHistorical && thenNotNowStrict) {
         const oldDate = new Date(top.capturedAt).toLocaleDateString([], { year: 'numeric', month: 'short' });
-        reply = `From back in ${oldDate}: ${excerpt} Still the case now, or has that shifted?`;
-      } else if (top.kind === 'document' && lengthMode !== 'minimal') {
-        const ack = pickNonRepeating(['Got it.', 'Right.', 'Yeah—', 'Looking at that now:'], recentPatterns.recentAcknowledgements);
-        if (citeDocs) {
-          reply = `${ack} From ${top.title}${citation}: ${excerpt}`;
+        reply = `Back in ${oldDate} you noted that ${excerpt.charAt(0).toLowerCase()}${excerpt.slice(1)} Still the case, or has that changed?`;
+      } else if (top.kind === 'document') {
+        const shortSource = top.title
+          .replace(/IZA Master Language, Voice Manners, Proactive Engine & 1–30 Year Architecture/i, 'your IZA language and lifetime notes')
+          .replace(/IZA Build & Installed Functions Cheat Sheet/i, 'your build notes')
+          .replace(/IZA Production Privacy Policy & WA Surveillance Compliance/i, 'the privacy policy')
+          .replace(/\s*\(.*?\)/g, '')
+          .trim();
+        if (citeDocs && lengthMode !== 'minimal') {
+          reply = `From ${shortSource}: ${excerpt}`;
         } else {
-          reply = `${ack} ${excerpt}`;
+          reply = excerpt;
         }
-      } else if (citeDocs && top.kind === 'document') {
-        reply = `${excerpt}${citation}`;
+      } else {
+        reply = `From what you saved earlier: ${excerpt}`;
       }
 
       if (lengthMode === 'detailed' && matchedKnowledge.length > 1) {
         const second = matchedKnowledge[1];
-        const secondExcerpt = synthesizeKnowledgeSnippet([second], userText, 180);
+        const secondExcerpt = synthesizeKnowledgeSnippet([second], userText, 160);
         if (secondExcerpt && second.sourceChunk !== top.sourceChunk) {
-          reply += ` Also tied in ${second.sourceChunk}: ${secondExcerpt}`;
+          reply += ` Also worth noting: ${secondExcerpt}`;
         }
       }
 
@@ -477,70 +597,67 @@ function generateSovereignCompanionResponse(
     }
   }
 
-  // 2. Casual greetings & presence checks (no robotic support scripts)
-  if (/^(hi|hey|hello|morning|afternoon|evening|yo)\b/.test(clean) || clean.includes('are you there') || clean.includes('can you hear me')) {
-    const open = pickNonRepeating(
-      [
-        dynamicContext?.suggestedOpening || "Hey. I'm listening.",
-        "Yeah, loud and clear. What are we looking at?",
-        "I'm right here. What's on your mind?",
-        blueprint.sampleLine,
-      ],
-      recentPatterns.recentOpenings
-    );
-    return finalize(open);
-  }
-
-  // 3. Identity & Multi-Year Evolution check
-  if (clean.includes('who are you') || clean.includes('what are you') || clean.includes('years') || clean.includes('horizon')) {
-    const horizonSummary = `Right now I'm calibrated at the ${blueprint.yearsLabel} horizon (${blueprint.title}). ${blueprint.languageSignature}`;
+  // 5. Identity & Multi-Year Evolution check
+  if (clean.includes('who are you') || clean.includes('what are you') || clean.includes('horizon')) {
+    const horizonLine =
+      horizon === 'year_1'
+        ? "Right now we're working in a straightforward 1-year rhythm—grounded, practical, and easy to talk to."
+        : `We're currently set to the ${blueprint.yearsLabel} horizon, keeping continuity across your people, projects, and decisions.`;
     if (lengthMode === 'minimal') {
-      return finalize(`I'm IZA—your confidant and memory keeper, set at ${blueprint.yearsLabel}.`);
+      return finalize(`I'm IZA—your confidant and memory keeper.`);
     }
-    return finalize(`${horizonSummary} Everything you feed me stays scoped cleanly to your account across chapters.`);
+    return finalize(`I'm IZA. ${horizonLine}`);
   }
 
-  // 4. How are you / status check
-  if (clean.includes('how are you') || clean.includes('how are things')) {
-    const reply = pickNonRepeating(
-      [
-        "Steady and clear. How's your end holding up?",
-        "All good here—everything's synced. How's your day tracking?",
-        "Doing well. Quiet on the vault side. What's happening with you?",
-      ],
-      recentPatterns.recentOpenings
-    );
-    return finalize(reply);
-  }
-
-  // 5. Disagreement / candid judgement or memory/vault inquiry
-  if (clean.includes('remember') || clean.includes('recall') || clean.includes('vault') || clean.includes('notes') || clean.includes('memory')) {
-    return finalize("Ask me specifically about any person, project, or document you've fed in, and I'll pull the exact section or thread.");
-  }
-
+  // 6. Health / check-in natural acknowledgement
   if (clean.includes('health') || clean.includes('medication') || clean.includes('dose') || clean.includes('pulse') || clean.includes('stress')) {
-    const noteCue = pulseContext && pulseContext.includes('Check-in') ? ' Noted alongside your recent pulse.' : '';
-    return finalize(`Logged.${noteCue} Take it steady—want to set a gentle reminder or keep it quiet?`);
+    const noteCue = pulseContext && pulseContext.includes('Check-in') ? ' Tied it in with your recent check-in too.' : '';
+    return finalize(`Got it, kept a note of that.${noteCue} Take it steady—want a gentle reminder later or leave it quiet?`);
   }
 
-  // 6. Tone-calibrated natural reflection / open question
+  // 7. Natural, unscripted peer responses (never echoing input back in quotes)
   const ack = pickNonRepeating(
-    ['Got it.', 'Fair.', 'Yeah, that tracks.', 'Alright.', 'Okay, kept that.'],
+    ['Got it.', 'Fair enough.', 'Yeah, that makes sense.', 'Alright.', 'Okay, noted.'],
     recentPatterns.recentAcknowledgements
   );
 
   if (clean.endsWith('?')) {
     if (toneStyle === 'direct_concise' || lengthMode === 'minimal') {
-      return finalize(`${ack} I don't have a matching document section for that yet—feed the doc or give me the context and I'll lock it in.`, ack);
+      return finalize("I don't have notes on that yet—give me the short version and I'll keep it.", ack);
     }
-    return finalize(`${ack} I haven't spotted a fed document covering "${userText.trim()}" yet. Want to drop the text in or walk me through the short version?`, ack);
+    return finalize(
+      pickNonRepeating(
+        [
+          "I haven't got notes on that yet. Want to walk me through the gist?",
+          "Nothing saved on that one so far—tell me what you're thinking and I'll hold onto it.",
+          "Don't have the details on that yet. What's the background?",
+        ],
+        recentPatterns.recentOpenings
+      ),
+      ack
+    );
+  }
+
+  if (toneStyle === 'direct_concise' || lengthMode === 'minimal') {
+    return finalize(ack, ack);
   }
 
   if (horizon === 'year_10' || horizon === 'year_20' || horizon === 'year_30') {
-    return finalize(`${ack} Held in your ${blueprint.yearsLabel} continuity thread. Want to tie it to a longer-term commitment or leave it as a working note?`, ack);
+    return finalize(`${ack} Keeping that in your ${blueprint.yearsLabel} thread. Anything else you want tied to it?`, ack);
   }
 
-  return finalize(`${ack} Held onto that: "${userText.trim()}".`, ack);
+  return finalize(
+    pickNonRepeating(
+      [
+        `${ack} Keep going if there's more on your mind.`,
+        `${ack} I'll hold onto that.`,
+        `Makes sense. What's the next piece?`,
+        `Yeah, I'm with you. Go on.`,
+      ],
+      recentPatterns.recentOpenings
+    ),
+    ack
+  );
 }
 
 // REST endpoint for Confidant text chat (gemini-3.8-flash + Sovereign Companion)
@@ -608,8 +725,9 @@ app.post('/api/gemini/chat', async (req, res) => {
 
     const recentSpoken = getRecentSpokenPatterns();
 
-    const memoryContext = storedMemories.length > 0
-      ? storedMemories.slice(0, 25).map((m: any) => `- [${m.kind || 'note'}]: ${String(m.content || '').slice(0, 240)}`).join('\n')
+    const personalMemories = storedMemories.filter((m: any) => m.kind !== 'document');
+    const memoryContext = personalMemories.length > 0
+      ? personalMemories.slice(0, 25).map((m: any) => `- [${m.kind || 'note'}]: ${String(m.content || '').slice(0, 240)}`).join('\n')
       : '(Vault is ready for your first memories)';
 
     const knowledgeInjection = knowledgeMatches.length > 0
@@ -648,7 +766,7 @@ ${memoryContext}
 
     const generated = await callGeminiGenerate(contents as any, {
       systemInstruction,
-      preferredModels: ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-3.8-flash'],
+      preferredModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
     });
 
     // If Gemini API is online, use model generation; otherwise, synthesize document-grounded Sovereign reply
@@ -817,7 +935,7 @@ app.post('/api/iza/preview-voice', async (req, res) => {
         [{ role: 'user', parts: [{ text: prompt }] }],
         {
           systemInstruction: `${dynamicContext.systemInstruction}\n${knowledgeBlock}`,
-          preferredModels: ['gemini-3.1-flash-lite', 'gemini-flash-latest'],
+          preferredModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
         }
       );
       if (generated && generated.trim()) {
@@ -2467,8 +2585,9 @@ wss.on('connection', async (clientWs: WebSocket) => {
     await markInteraction(resolvedUserId, 'normal', 'voice');
 
     const storedMemories = await getMemories(resolvedUserId, 60).catch(() => []);
-    const memoryContext = storedMemories.length > 0
-      ? storedMemories.slice(0, 25).map((m: any) => `[${m.kind || 'memory'}]: ${String(m.content || '').slice(0, 240)}`).join('; ')
+    const personalMemories = storedMemories.filter((m: any) => m.kind !== 'document');
+    const memoryContext = personalMemories.length > 0
+      ? personalMemories.slice(0, 25).map((m: any) => `[${m.kind || 'memory'}]: ${String(m.content || '').slice(0, 240)}`).join('; ')
       : 'No prior memories anchored yet.';
     memoryContextCache = memoryContext;
 
@@ -2623,13 +2742,13 @@ ${memoryContext}`.trim(),
       signals: dynamicVoice.signals
     }));
 
-    // If day 1 and first introduction has never been spoken, speak it once
+    // If day 1 and first introduction has never been spoken, initiate a natural greeting turn
     if (!dynamicVoice.signals.firstIntroductionGiven && (dynamicVoice.signals.tenureStage === 'day_1' || dynamicVoice.signals.interactionCount === 0)) {
       session.sendClientContent({
         turns: [
           {
             role: 'user',
-            parts: [{ text: `Say aloud naturally to the person: "${dynamicVoice.suggestedOpening}"` }],
+            parts: [{ text: 'Hey IZA.' }],
           },
         ],
         turnComplete: true,
@@ -2760,7 +2879,7 @@ app.post('/api/gemini/caching', async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
   try {
-    const { model = 'gemini-3.8-flash', displayName, ttl = '300s', contents, systemInstruction } = req.body;
+    const { model = 'gemini-3.1-flash-lite', displayName, ttl = '300s', contents, systemInstruction } = req.body;
     const cache = await ai.caches.create({
       model,
       config: {

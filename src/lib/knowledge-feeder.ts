@@ -588,33 +588,47 @@ export async function deleteDocumentGroup(
 // ---------------------------------------------------------------------------
 // Knowledge & Document Search for Conversational & Voice Answers (Sovereign + Gemini)
 // ---------------------------------------------------------------------------
+export function isExplicitSpecOrArchitectureQuery(query: string): boolean {
+  const q = (query || '').toLowerCase();
+  return /\b(memory zone|zones|golden migration|proactive level|three speeds|three lifetimes|lifetime memory|privacy policy|surveillance act|build sheet|cheat sheet|app store|reviewer|filing agent|folder standard|mem-core|life-00|evolution|horizon|architecture|specification|spec|iza rule|why don'?t you say|why do you avoid|here to help|permission|consent protocol)\b/i.test(q);
+}
+
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'what', 'when', 'where',
   'which', 'about', 'into', 'your', 'just', 'like', 'know', 'does', 'did', 'are', 'was',
   'were', 'will', 'would', 'could', 'should', 'can', 'how', 'why', 'who', 'you', 'iza',
   'tell', 'please', 'explain', 'give', 'show', 'am', 'is', 'be', 'do', 'say', 'saying',
-  'avoid', 'never', 'always', 'mean', 'means',
+  'avoid', 'never', 'always', 'mean', 'means', 'good', 'morning', 'afternoon', 'evening',
+  'night', 'today', 'day', 'time', 'going', 'doing', 'getting', 'hey', 'hello', 'really',
+  'talk', 'talking', 'speak', 'speaking', 'naturally', 'natural', 'prompt', 'prompts',
 ]);
 
 export async function searchKnowledgeForAnswer(
   userId: string = 'sovereign_user',
   query: string,
-  limit: number = 5
+  limit: number = 5,
+  options?: { includeCoreSpecs?: boolean }
 ): Promise<KnowledgeMatch[]> {
   const cleanQuery = (query || '').trim().toLowerCase();
   if (!cleanQuery) return [];
 
+  const allowCoreSpecs = options?.includeCoreSpecs ?? isExplicitSpecOrArchitectureQuery(cleanQuery);
   const allWords = cleanQuery.split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
   const tokens = allWords.filter((t) => !STOPWORDS.has(t));
 
-  // Build consecutive 2-word and 3-word phrases for high-precision spec matching (e.g. "here to help", "memory zones")
+  if (tokens.length === 0 && cleanQuery.length < 10) {
+    return [];
+  }
+
+  // Build consecutive 2-word and 3-word phrases for high-precision spec matching
   const phrases: Array<{ text: string; weight: number }> = [];
   for (let i = 0; i < allWords.length - 1; i++) {
     const two = `${allWords[i]} ${allWords[i + 1]}`;
-    if (two.length >= 6) phrases.push({ text: two, weight: 2.2 });
+    const hasTopicWord = !STOPWORDS.has(allWords[i]) || !STOPWORDS.has(allWords[i + 1]);
+    if (two.length >= 6 && hasTopicWord) phrases.push({ text: two, weight: 2.2 });
     if (i < allWords.length - 2) {
       const three = `${allWords[i]} ${allWords[i + 1]} ${allWords[i + 2]}`;
-      if (three.length >= 9) phrases.push({ text: three, weight: 4.5 });
+      if (three.length >= 9 && hasTopicWord) phrases.push({ text: three, weight: 4.5 });
     }
   }
 
@@ -638,6 +652,15 @@ export async function searchKnowledgeForAnswer(
 
     for (const row of res.rows) {
       const meta = (row.meta || {}) as any;
+      const isCoreSpec =
+        meta.source === 'built_in_core_spec' ||
+        String(meta.docGroupId || '').startsWith('core_iza_');
+
+      // Keep internal IZA architecture/spec docs out of ordinary personal queries unless explicitly requested
+      if (isCoreSpec && !allowCoreSpecs) {
+        continue;
+      }
+
       const contentStr = String(row.content || '');
       const contentLower = contentStr.toLowerCase();
       const contentNormalized = contentLower.replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
@@ -654,10 +677,10 @@ export async function searchKnowledgeForAnswer(
       let score = 0;
 
       // Full phrase bonus
-      if (cleanQuery.length >= 4 && contentLower.includes(cleanQuery)) {
+      if (cleanQuery.length >= 6 && contentLower.includes(cleanQuery)) {
         score += 6.0;
       }
-      if (cleanQuery.length >= 4 && titleLower.includes(cleanQuery)) {
+      if (cleanQuery.length >= 6 && titleLower.includes(cleanQuery)) {
         score += 4.5;
       }
 
@@ -680,12 +703,17 @@ export async function searchKnowledgeForAnswer(
         }
       }
 
-      if (tokens.length > 0 && matchedTokens === 0 && score === 0) {
+      if (matchedTokens === 0 && score < 2.2) {
         continue;
       }
 
-      // Authoritative fed documents outrank conversational voice transcripts on ties
-      if (row.kind === 'document') score += 1.8;
+      // Require higher relevance before interrupting with a document quote
+      if (row.kind === 'document' && score < 2.4 && matchedTokens < 2) {
+        continue;
+      }
+
+      // Authoritative user-uploaded or requested documents outrank casual voice logs on ties
+      if (row.kind === 'document') score += 1.5;
       if (row.kind === 'voice_text' || meta.source === 'live_modal_text') score -= 1.2;
       score += Number(row.salience || 0.5) * 0.3;
 

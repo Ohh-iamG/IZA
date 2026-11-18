@@ -136,6 +136,8 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
   const [relationshipSignals, setRelationshipSignals] = useState<any>(null);
   const [activeHorizonBadge, setActiveHorizonBadge] = useState<string>('1Y');
   const [activeLocale, setActiveLocale] = useState<string>('en-AU');
+  const activeLocaleRef = useRef<string>('en-AU');
+  const lastIzaUtteranceRef = useRef<string>('');
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -354,8 +356,13 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
         setStatusNotice(msg);
       },
       onSpeechText: (spokenText) => {
+        lastIzaUtteranceRef.current = spokenText.toLowerCase().trim();
         setOutputTranscript(spokenText);
         setTranscriptHistory((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.sender === 'iza' && last.text === spokenText) {
+            return prev;
+          }
           const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
           return [...prev, { sender: 'iza', text: spokenText, time }];
         });
@@ -370,10 +377,12 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
         setInputVolume(Math.min(1, vol * 6));
       },
       onDynamicOpening: (opening, _isFirstEver, signals) => {
+        lastIzaUtteranceRef.current = opening.toLowerCase().trim();
         setDynamicOpening(opening);
         setRelationshipSignals(signals);
         if (signals?.languageConfig?.locale) {
           setActiveLocale(signals.languageConfig.locale);
+          activeLocaleRef.current = signals.languageConfig.locale;
           client.setLocale(signals.languageConfig.locale);
         }
         if (signals?.activeHorizon) {
@@ -403,6 +412,7 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
       .then((evo) => {
         if (evo?.languageConfig?.locale) {
           setActiveLocale(evo.languageConfig.locale);
+          activeLocaleRef.current = evo.languageConfig.locale;
           client.setLocale(evo.languageConfig.locale);
         }
         if (evo?.activeHorizon) {
@@ -422,7 +432,7 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
       console.warn('Client connect notice:', err);
     });
 
-    // Continuous SpeechRecognition fallback: ensures user speech is transcribed and IZA speaks back even if upstream live socket is in sovereign mode
+    // Continuous SpeechRecognition fallback with echo-gating so IZA never transcribes her own speaker output
     let recognition: any = null;
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SpeechRec) {
@@ -430,9 +440,18 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
         recognition = new SpeechRec();
         recognition.continuous = true;
         recognition.interimResults = true;
-        recognition.lang = activeLocale || 'en-AU';
+        recognition.lang = activeLocaleRef.current || 'en-AU';
 
         recognition.onresult = (event: any) => {
+          // Ignore microphone pickup while IZA's speaker TTS is active or just finished (<700ms)
+          const synthBusy = typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis.speaking;
+          const recentlySpoke = clientRef.current
+            ? clientRef.current.isBrowserSpeaking || (Date.now() - clientRef.current.lastSpokeEndedAt < 700)
+            : false;
+          if (synthBusy || recentlySpoke) {
+            return;
+          }
+
           let interim = '';
           let final = '';
           for (let i = event.resultIndex; i < event.results.length; ++i) {
@@ -448,19 +467,25 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
             setInputTranscript(currentText);
           }
 
-          if (final.trim().length > 0) {
+          const finalClean = final.trim();
+          if (finalClean.length > 0) {
+            // Extra safeguard against speaker echo repeating IZA's last sentence
+            const lastSpoken = lastIzaUtteranceRef.current;
+            if (lastSpoken && finalClean.length >= 10 && lastSpoken.includes(finalClean.toLowerCase())) {
+              return;
+            }
+
             const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
             setTranscriptHistory((prev) => {
               const last = prev[prev.length - 1];
               if (last && last.sender === 'user') {
-                return [...prev.slice(0, -1), { sender: 'user', text: final.trim(), time }];
+                return [...prev.slice(0, -1), { sender: 'user', text: finalClean, time }];
               }
-              return [...prev, { sender: 'user', text: final.trim(), time }];
+              return [...prev, { sender: 'user', text: finalClean, time }];
             });
 
-            // Send spoken utterance to server to anchor into vault and speak response aloud!
             if (clientRef.current) {
-              clientRef.current.sendText(final.trim());
+              clientRef.current.sendText(finalClean);
             }
           }
         };
@@ -468,7 +493,10 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
         recognition.onerror = () => {};
         recognition.onend = () => {
           if (isOpen) {
-            try { recognition.start(); } catch (_) {}
+            try {
+              recognition.lang = activeLocaleRef.current || 'en-AU';
+              recognition.start();
+            } catch (_) {}
           }
         };
 

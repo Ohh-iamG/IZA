@@ -169,7 +169,7 @@ export function getRecentSpokenPatterns() {
 }
 
 export const IZA_FIRST_EVER_INTRODUCTION =
-  "I'm IZA. It's really good to meet you. You can talk to me, build with me, keep things with me, or just have me around. As we spend time together, I'll build continuity around the things you choose to share, so this doesn't have to feel like we're starting again every time. Anyway... this is day one. Let's see where we go.";
+  "Hey, I'm IZA. Good to meet you—talk, drop notes, or bring things you want me to keep track of, and I'll hold the thread as we go.";
 
 // ---------------------------------------------------------------------------
 // 2. Multi-Year Horizons (1 · 5 · 10 · 20 · 30 Years) & Language Profiles
@@ -605,15 +605,15 @@ export async function determineDynamicGreeting(
     };
   }
 
-  // 2. Direct task query: Acknowledge and answer directly
+  // 2. Only treat explicit retrieval commands as lookup openings (not casual questions like "How's your morning?")
   if (userUtterance) {
-    const directQuestions = /^(where|what|how|who|can you|find|search|is there|did i|show me|look up)/i;
-    if (directQuestions.test(userUtterance.trim())) {
+    const explicitLookup = /^(find|search|look up|show me|did i|pull up)\b/i;
+    if (explicitLookup.test(userUtterance.trim())) {
       const directResponses = [
-        "I remember that. Let me find it.",
-        "Yep. On it.",
-        "Got it. Pulling that up.",
-        "Looking into that now."
+        "On it.",
+        "Let me look.",
+        "Hang on, checking that now.",
+        "One sec."
       ];
       const directOpening = directResponses[Math.floor(Math.random() * directResponses.length)];
       return {
@@ -624,39 +624,47 @@ export async function determineDynamicGreeting(
     }
   }
 
-  // 3. Horizon & Signal-calibrated Spoken Openings
+  // 3. Natural spoken openings calibrated by time of day, gap & horizon (no repeating canned monologues)
   let opening = "Hey.";
+  const pickFresh = (options: string[]) => {
+    const recentSet = new Set(recentOpenings.map((r) => r.toLowerCase()));
+    return options.find((o) => !recentSet.has(o.toLowerCase())) || options[Math.floor(Math.random() * options.length)];
+  };
 
-  if (languageConfig.horizonOverride !== 'auto') {
-    opening = blueprint.sampleLine;
-  } else if (sessionGap === 'long absence') {
-    opening = "Well, it's been a while. Good to hear you again.";
+  if (sessionGap === 'long absence') {
+    opening = pickFresh(["Been a while—good to hear from you.", "Hey, good to have you back. What's new?"]);
   } else if (sessionGap === 'weeks') {
-    opening = "Hey. It's been a little while—how have things been?";
+    opening = pickFresh(["Hey, it's been a bit—how have things been?", "Good to hear you. What's been happening?"]);
   } else if (timeOfDay === 'late night') {
-    opening = "Still going?";
+    opening = pickFresh(["Still up?", "Late one tonight—what's on your mind?"]);
   } else if (userEnergy === 'energetic' || userEnergy === 'excited') {
-    opening = "You sound ready to go. What's happening?";
+    opening = pickFresh(["You sound ready to go. What's happening?", "Alright, what are we tackling?"]);
   } else if (userEnergy === 'tired' || userEnergy === 'quiet') {
-    opening = "Hey. Taking it easy?";
+    opening = pickFresh(["Hey. Taking it steady?", "Quiet one today?"]);
   } else if (sessionGap === 'hours') {
-    const hoursOpenings = [
-      "Hey. How'd you go?",
-      "Hey again. How'd things turn out?",
-      "Back again. What's on your mind?"
-    ];
-    opening = hoursOpenings[Math.floor(Math.random() * hoursOpenings.length)];
+    opening = pickFresh([
+      "Hey again. How'd you go?",
+      "Back again—what's on your mind?",
+      "Hey. How'd that end up going?"
+    ]);
   } else if (timeOfDay === 'morning') {
-    opening = interactionEnergy > 0.7 
-      ? "Morning! Ready to get stuck in?" 
-      : "Morning. What's happening?";
+    opening = pickFresh([
+      "Morning. What's happening today?",
+      "Morning—how's the day looking?",
+      "Hey, morning. What are we looking at?"
+    ]);
   } else if (timeOfDay === 'afternoon') {
-    opening = "Afternoon. How's the day shaping up?";
+    opening = pickFresh([
+      "Afternoon. How's the day going?",
+      "Hey. How's your afternoon shaping up?"
+    ]);
   } else if (timeOfDay === 'evening') {
-    opening = "Evening. How was the day?";
+    opening = pickFresh([
+      "Evening. How was the day?",
+      "Hey. Winding down or still going?"
+    ]);
   } else {
-    const simple = ["Hey.", "Yep. What are we doing?", "Alright. What's happening?"];
-    opening = simple[Math.floor(Math.random() * simple.length)];
+    opening = pickFresh(["Hey. What's on your mind?", "Alright—what are we looking at?", "Hey, I'm listening."]);
   }
 
   signals.suggestedOpening = opening;
@@ -751,7 +759,12 @@ export async function buildDynamicRelationshipSystemPrompt(
   let candidateMemories: any[] = [];
   try {
     const { getMemories } = await import('../db/users.ts');
-    candidateMemories = await getMemories(userId, 120);
+    const rawMemories = await getMemories(userId, 120);
+    // Exclude bulk fed system/specification chunks from personal memory scoring
+    candidateMemories = rawMemories.filter((m: any) => {
+      const docGroup = String(m?.meta?.docGroupId || '');
+      return m.kind !== 'document' && !docGroup.startsWith('core_iza_');
+    });
   } catch (_) {}
 
   const surfacedMemories = currentPrompt 
@@ -761,9 +774,9 @@ export async function buildDynamicRelationshipSystemPrompt(
   let memoryContextInjection = '';
   if (surfacedMemories.length > 0) {
     memoryContextInjection = `
-RELEVANT SHARED CONTEXT & DOCUMENTS (DO NOT RECITE MECHANICALLY, WEAVE IN NATURALLY):
-${surfacedMemories.map(m => `• [${m.kind || 'memory'} #${m.id}]: ${m.content}`).join('\n')}
-REMINDER: The person experiences the memory, NOT the memory system. Never say "According to my records" or "You have a high-salience memory". If citing a document section, reference it cleanly and briefly.
+RELEVANT SHARED CONTEXT (DO NOT RECITE MECHANICALLY, WEAVE IN NATURALLY):
+${surfacedMemories.map(m => `• [${m.kind || 'memory'}]: ${m.content}`).join('\n')}
+REMINDER: Speak naturally as a person who remembers—never quote system labels, prompt headings, markdown formatting, or spec filenames out loud.
 `;
   }
 
@@ -795,7 +808,7 @@ USER LANGUAGE & VOICE CALIBRATION:
 - ${toneDirectiveMap[lang.toneStyle]}
 - ${lengthDirectiveMap[lang.responseLength]}
 - Natural Contractions: ${lang.contractionsEnabled ? 'Enabled (speak like a real person)' : 'Formal phrasing'}
-- Document Section Citations: ${lang.citeDocuments ? 'Enabled (mention exact § or filename naturally when answering from docs)' : 'Natural paraphrase only'}
+- Document Citations: ${lang.citeDocuments ? 'Enabled (mention the note topic briefly in plain English when helpful—never read .md filenames or § section numbers aloud)' : 'Natural paraphrase only'}
 - THEN ≠ NOW Temporal Verification: ${lang.thenNotNowStrict ? 'Strict (always verify stale historical facts)' : 'Standard'}
 ${lang.customVoiceNotes ? `- Custom Voice Guidance: ${lang.customVoiceNotes}` : ''}
 

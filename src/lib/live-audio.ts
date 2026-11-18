@@ -120,6 +120,8 @@ export class GeminiLiveClient {
   private isDisconnecting = false;
   private currentUtterance: SpeechSynthesisUtterance | null = null;
   private cachedVoices: SpeechSynthesisVoice[] = [];
+  public isBrowserSpeaking = false;
+  public lastSpokeEndedAt = 0;
 
   constructor(callbacks: LiveSessionCallbacks, initialMode: 'sovereign' | 'neural' = 'sovereign') {
     this.callbacks = callbacks;
@@ -265,15 +267,29 @@ export class GeminiLiveClient {
   }
 
   /**
+   * Clean text for natural spoken playback (never read markdown, filenames, or § markers aloud)
+   */
+  public static cleanTextForSpeech(raw: string): string {
+    return (raw || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/\([^)]*\.(?:md|txt|json|pdf|csv)[^)]*\)/gi, '')
+      .replace(/\b[A-Z0-9_]{3,}\.(?:md|txt|json|pdf|csv)\b/gi, '')
+      .replace(/§\s*\d+(?:\s*\/\s*\d+)?/g, '')
+      .replace(/[*#_`>]/g, '')
+      .replace(/\[[^\]]+\]/g, '')
+      .replace(/\s*[—–]\s*/g, ', ')
+      .replace(/\s*;\s*/g, '. ')
+      .replace(/\s+([,.;:!?])/g, '$1')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  /**
    * Speak response aloud via high-quality browser speech synthesis
    * Retains reference to utterance to prevent Chromium garbage-collection bug
    */
   public speakBrowserVoice(text: string): void {
     if (typeof window === 'undefined') return;
-
-    // Play subtle audio cue so speaker is verified active
-    this.playChime('response');
-
     if (!('speechSynthesis' in window)) return;
 
     try {
@@ -286,11 +302,11 @@ export class GeminiLiveClient {
       const launchSpeech = () => {
         try {
           window.speechSynthesis.resume();
-          const cleanText = text.replace(/[*#_`]/g, '').trim();
+          const cleanText = GeminiLiveClient.cleanTextForSpeech(text);
           if (!cleanText) return;
 
           const utterance = new SpeechSynthesisUtterance(cleanText);
-          utterance.rate = 1.0;
+          utterance.rate = 0.98;
           utterance.pitch = 1.0;
           utterance.volume = 1.0;
           utterance.lang = this.preferredLocale || 'en-AU';
@@ -299,12 +315,13 @@ export class GeminiLiveClient {
           const targetLangPrefix = (this.preferredLocale || 'en-AU').toLowerCase();
           const targetLangBase = targetLangPrefix.split('-')[0];
           const preferred =
-            voices.find(v => v.lang.toLowerCase() === targetLangPrefix && (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Karen') || v.name.includes('Catherine') || v.name.includes('Hayley'))) ||
+            voices.find(v => v.lang.toLowerCase() === targetLangPrefix && (v.name.includes('Natural') || v.name.includes('Online') || v.name.includes('Google') || v.name.includes('Karen') || v.name.includes('Catherine') || v.name.includes('Hayley'))) ||
             voices.find(v => v.lang.toLowerCase() === targetLangPrefix) ||
             voices.find(v =>
-              (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Samantha') ||
+              (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Samantha') ||
                v.name.includes('Victoria') || v.name.includes('Karen') || v.name.includes('Moira') ||
-               v.name.includes('Zira') || v.name.includes('Jenny') || v.name.includes('Aria')) &&
+               v.name.includes('Daniel') || v.name.includes('Serena') || v.name.includes('Ava') ||
+               v.name.includes('Jenny') || v.name.includes('Aria')) &&
               v.lang.toLowerCase().startsWith(targetLangBase)
             ) ||
             voices.find(v => v.lang.toLowerCase().startsWith(targetLangBase));
@@ -316,26 +333,33 @@ export class GeminiLiveClient {
           // Retain strong reference against Chromium garbage collector
           this.currentUtterance = utterance;
           (window as any).__activeIzaUtterance = utterance;
+          this.isBrowserSpeaking = true;
 
           this.callbacks.onStatusChange?.('speaking');
 
           utterance.onstart = () => {
+            this.isBrowserSpeaking = true;
             this.callbacks.onStatusChange?.('speaking');
           };
 
           utterance.onend = () => {
             this.currentUtterance = null;
+            this.isBrowserSpeaking = false;
+            this.lastSpokeEndedAt = Date.now();
             this.callbacks.onStatusChange?.('listening');
           };
 
           utterance.onerror = (e) => {
             console.warn('SpeechSynthesis playback notice:', e);
             this.currentUtterance = null;
+            this.isBrowserSpeaking = false;
+            this.lastSpokeEndedAt = Date.now();
             this.callbacks.onStatusChange?.('listening');
           };
 
           window.speechSynthesis.speak(utterance);
         } catch (inner) {
+          this.isBrowserSpeaking = false;
           console.warn('Inner speech synthesis error:', inner);
         }
       };
@@ -346,6 +370,7 @@ export class GeminiLiveClient {
         launchSpeech();
       }
     } catch (e) {
+      this.isBrowserSpeaking = false;
       console.warn('Browser speech synthesis notice:', e);
     }
   }
@@ -414,12 +439,11 @@ export class GeminiLiveClient {
             if (data.speechText) {
               this.callbacks.onSpeechText?.(data.speechText);
               this.speakBrowserVoice(data.speechText);
+            } else if (data.outputTranscript) {
+              this.callbacks.onOutputTranscript?.(data.outputTranscript);
             }
             if (data.inputTranscript) {
               this.callbacks.onInputTranscript?.(data.inputTranscript);
-            }
-            if (data.outputTranscript) {
-              this.callbacks.onOutputTranscript?.(data.outputTranscript);
             }
             if (data.memoryAnchored) {
               this.callbacks.onMemoryAnchored?.(data.memoryAnchored);

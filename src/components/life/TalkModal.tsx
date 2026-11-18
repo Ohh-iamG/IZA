@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { X, Send, Mic, Sparkles, Loader2, Volume2, VolumeX } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { GeminiLiveClient } from '../../lib/live-audio';
 
 interface TalkModalProps {
   isOpen: boolean;
@@ -37,15 +38,21 @@ export const TalkModal: React.FC<TalkModalProps> = ({
     if ('speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
+        const clean = GeminiLiveClient.cleanTextForSpeech(text);
+        if (!clean) return;
+        const utterance = new SpeechSynthesisUtterance(clean);
         utterance.rate = 0.98;
-        utterance.pitch = 1.02;
+        utterance.pitch = 1.0;
         utterance.volume = 1.0;
+        utterance.lang = 'en-AU';
         const voices = window.speechSynthesis.getVoices();
-        const preferred = voices.find(v => 
-          (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Samantha') || v.name.includes('Victoria') || v.name.includes('Karen') || v.name.includes('Moira') || v.name.includes('Zira')) &&
-          v.lang.startsWith('en')
-        ) || voices.find(v => v.lang.startsWith('en'));
+        const preferred =
+          voices.find(v => v.lang.toLowerCase() === 'en-au' && (v.name.includes('Natural') || v.name.includes('Google'))) ||
+          voices.find(v => v.lang.toLowerCase() === 'en-au') ||
+          voices.find(v =>
+            (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Samantha') || v.name.includes('Victoria') || v.name.includes('Karen') || v.name.includes('Moira') || v.name.includes('Zira')) &&
+            v.lang.startsWith('en')
+          ) || voices.find(v => v.lang.startsWith('en'));
         if (preferred) utterance.voice = preferred;
         window.speechSynthesis.speak(utterance);
       } catch (e) {

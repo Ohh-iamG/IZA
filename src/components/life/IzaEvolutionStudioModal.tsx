@@ -18,6 +18,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { GeminiLiveClient } from '../../lib/live-audio';
 
 export interface HorizonBlueprintView {
   id: 'year_1' | 'year_5' | 'year_10' | 'year_20' | 'year_30';
@@ -172,13 +173,15 @@ export const IzaEvolutionStudioModal: React.FC<IzaEvolutionStudioModalProps> = (
     try {
       window.speechSynthesis.resume();
       window.speechSynthesis.cancel();
-      const clean = text.replace(/[*#_`]/g, '').trim();
+      const clean = GeminiLiveClient.cleanTextForSpeech(text);
       if (!clean) return;
       const utt = new SpeechSynthesisUtterance(clean);
+      utt.rate = 0.98;
       utt.lang = config.locale || 'en-AU';
       const voices = window.speechSynthesis.getVoices();
       const langBase = (config.locale || 'en-AU').toLowerCase().split('-')[0];
       const match =
+        voices.find((v) => v.lang.toLowerCase() === (config.locale || 'en-AU').toLowerCase() && (v.name.includes('Natural') || v.name.includes('Google'))) ||
         voices.find((v) => v.lang.toLowerCase() === (config.locale || 'en-AU').toLowerCase()) ||
         voices.find((v) => v.lang.toLowerCase().startsWith(langBase));
       if (match) utt.voice = match;
