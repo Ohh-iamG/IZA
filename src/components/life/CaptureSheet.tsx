@@ -1,11 +1,13 @@
 import React, { useState, useRef } from 'react';
-import { Mic, Camera, PenLine, FileText, X, Loader2, ArrowRight } from 'lucide-react';
+import { Mic, Camera, PenLine, FileText, X, Loader2, ArrowRight, UploadCloud } from 'lucide-react';
+import { apiFetch } from '../../lib/api';
 
 interface CaptureSheetProps {
   isOpen: boolean;
   onClose: () => void;
   onMomentCreated: (moment: { content: string; kind: string; meta?: any }) => void;
   onOpenLiveVoice?: () => void;
+  onOpenBulkFeeder?: () => void;
 }
 
 type CaptureMode = 'menu' | 'talk' | 'see' | 'write' | 'add';
@@ -15,6 +17,7 @@ export const CaptureSheet: React.FC<CaptureSheetProps> = ({
   onClose,
   onMomentCreated,
   onOpenLiveVoice,
+  onOpenBulkFeeder,
 }) => {
   const [mode, setMode] = useState<CaptureMode>('menu');
   const [textContent, setTextContent] = useState('');
@@ -47,7 +50,7 @@ export const CaptureSheet: React.FC<CaptureSheetProps> = ({
     if (!textContent.trim() || isSubmitting) return;
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/memories', {
+      const res = await apiFetch('/api/memories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -118,7 +121,7 @@ export const CaptureSheet: React.FC<CaptureSheetProps> = ({
     if (!talkTranscript.trim() || isSubmitting) return;
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/memories', {
+      const res = await apiFetch('/api/memories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -185,7 +188,7 @@ export const CaptureSheet: React.FC<CaptureSheetProps> = ({
       const clientMeta = await getClientMetadata();
 
       // Post to attachments API to run vision OCR and index in PostgreSQL
-      const attachRes = await fetch('/api/attachments', {
+      const attachRes = await apiFetch('/api/attachments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -239,7 +242,7 @@ export const CaptureSheet: React.FC<CaptureSheetProps> = ({
       formData.append('domain', 'work');
       formData.append('metadata', JSON.stringify(clientMeta));
 
-      const res = await fetch('/api/documents/upload', {
+      const res = await apiFetch('/api/documents/upload', {
         method: 'POST',
         body: formData,
       });
@@ -558,6 +561,23 @@ export const CaptureSheet: React.FC<CaptureSheetProps> = ({
               placeholder="Document title or description..."
               className="w-full px-4 py-2.5 rounded-xl bg-[#132327] border border-[#1B2B30] text-sm text-[#F1F5F9] placeholder-[#5A6E76] focus:outline-none focus:border-[#2DD4BF]/50"
             />
+
+            {onOpenBulkFeeder && (
+              <button
+                type="button"
+                onClick={() => {
+                  handleClose();
+                  onOpenBulkFeeder();
+                }}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#132327] hover:bg-[#1B2B30] border border-[#2DD4BF]/30 text-xs text-[#71F5DB] font-medium flex items-center justify-between transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <UploadCloud className="w-4 h-4 shrink-0" />
+                  <span>Bulk Feed Multiple Docs (Up to 50 files & specs)</span>
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+              </button>
+            )}
 
             <div className="flex items-center justify-between pt-2">
               <button

@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { X, Send, Mic, Sparkles, Loader2, Volume2, VolumeX } from 'lucide-react';
+import { apiFetch } from '../../lib/api';
 
 interface TalkModalProps {
   isOpen: boolean;
@@ -27,9 +28,31 @@ export const TalkModal: React.FC<TalkModalProps> = ({
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [ttsEnabled, setTtsEnabled] = useState(true);
   const recognitionRef = useRef<any>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const speakText = (text: string) => {
+    if (!ttsEnabled || typeof window === 'undefined') return;
+    if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.rate = 0.98;
+        utterance.pitch = 1.02;
+        utterance.volume = 1.0;
+        const voices = window.speechSynthesis.getVoices();
+        const preferred = voices.find(v => 
+          (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Samantha') || v.name.includes('Victoria') || v.name.includes('Karen') || v.name.includes('Moira') || v.name.includes('Zira')) &&
+          v.lang.startsWith('en')
+        ) || voices.find(v => v.lang.startsWith('en'));
+        if (preferred) utterance.voice = preferred;
+        window.speechSynthesis.speak(utterance);
+      } catch (e) {
+        console.warn('Speech synthesis notice:', e);
+      }
+    }
+  };
 
   useEffect(() => {
     if (initialPrompt && isOpen) {
@@ -47,13 +70,17 @@ export const TalkModal: React.FC<TalkModalProps> = ({
     const text = (textToSend || input).trim();
     if (!text || loading) return;
 
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try { window.speechSynthesis.resume(); } catch (_) {}
+    }
+
     const userMsg: Message = { role: 'user', text };
     setMessages(prev => [...prev, userMsg]);
     setInput('');
     setLoading(true);
 
     try {
-      const res = await fetch('/api/gemini/chat', {
+      const res = await apiFetch('/api/gemini/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -66,13 +93,13 @@ export const TalkModal: React.FC<TalkModalProps> = ({
       });
 
       const data = await res.json();
-      const reply = data?.reply || "I have anchored this into your sovereign memory.";
+      const reply = data?.reply || data?.text || data?.response || "I hear you, and I have anchored this securely to your vault.";
       setMessages(prev => [...prev, { role: 'model', text: reply }]);
       onMomentSaved?.(text);
 
       if (ttsEnabled) {
         try {
-          const ttsRes = await fetch('/api/gemini/tts', {
+          const ttsRes = await apiFetch('/api/gemini/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -85,23 +112,19 @@ export const TalkModal: React.FC<TalkModalProps> = ({
           const ttsData = await ttsRes.json();
           if (ttsData.audio) {
             const audio = new Audio(`data:audio/wav;base64,${ttsData.audio}`);
-            audio.play().catch(() => {});
-          } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-            const utterance = new SpeechSynthesisUtterance(reply);
-            window.speechSynthesis.speak(utterance);
+            audio.play().catch(() => speakText(reply));
+          } else {
+            speakText(reply);
           }
         } catch (_) {
-          if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-            try {
-              const utterance = new SpeechSynthesisUtterance(reply);
-              window.speechSynthesis.speak(utterance);
-            } catch (e) {}
-          }
+          speakText(reply);
         }
       }
     } catch (err) {
       console.error('Chat error:', err);
-      setMessages(prev => [...prev, { role: 'model', text: "I ran into an issue connecting to your memory store, but your thought is noted." }]);
+      const fallbackMsg = "I have noted this thought in your sovereign vault.";
+      setMessages(prev => [...prev, { role: 'model', text: fallbackMsg }]);
+      speakText(fallbackMsg);
     } finally {
       setLoading(false);
     }

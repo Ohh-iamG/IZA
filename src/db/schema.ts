@@ -190,5 +190,26 @@ export const userRelationship = pgTable('user_relationship', {
   lastEnergy: text('last_energy').default('normal'),
   lastContext: text('last_context').default('unknown'),
   lastMemorySurfacedId: bigint('last_memory_surfaced_id', { mode: 'number' }),
+  horizonOverride: text('horizon_override').default('auto'),
+  languageConfig: jsonb('language_config').default({}),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
 });
+
+export const izaCommitment = pgTable('iza_commitment', {
+  id: serial('id').primaryKey(),
+  userId: text('user_id').notNull().default('sovereign_user'),
+  owner: text('owner').notNull().default('IZA'),
+  objective: text('objective').notNull(),
+  horizon: text('horizon').notNull().default('1_year'), // now | week | month | 1_year | 5_years | 10_years | 20_years | 30_years | lifetime
+  status: text('status').notNull().default('active'), // active | paused | completed | dismissed
+  nextReview: timestamp('next_review', { withTimezone: true }).defaultNow(),
+  authorisedAgents: text('authorised_agents').array().default(['iza_master']),
+  permissions: jsonb('permissions').default({ proactiveSurface: true, allowVoice: true }),
+  relatedMemories: text('related_memories').array().default([]),
+  relatedPeople: text('related_people').array().default([]),
+  relatedProjects: text('related_projects').array().default([]),
+  completionConditions: text('completion_conditions').default(''),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+});
+

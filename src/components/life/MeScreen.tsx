@@ -18,7 +18,10 @@ import {
   FileText,
   MapPin,
   Clock,
-  ArrowRight
+  ArrowRight,
+  Sliders,
+  UploadCloud,
+  BookOpen
 } from 'lucide-react';
 import { MomentItem } from './HomeScreen';
 import { groupMemoriesByDate } from '../../lib/date-groups';
@@ -32,6 +35,7 @@ interface MeScreenProps {
   onPurgeAccount: () => void;
   onViewCategory?: (cat: string) => void;
   onOpenInThread?: (moment: MomentItem) => void;
+  onOpenEvolutionStudio?: (tab: 'horizons' | 'language' | 'feed') => void;
 }
 
 export const MeScreen: React.FC<MeScreenProps> = ({
@@ -41,6 +45,7 @@ export const MeScreen: React.FC<MeScreenProps> = ({
   onPurgeAccount,
   onViewCategory,
   onOpenInThread,
+  onOpenEvolutionStudio,
 }) => {
   const [activeDetailModal, setActiveDetailModal] = useState<string | null>(null);
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
@@ -157,6 +162,67 @@ export const MeScreen: React.FC<MeScreenProps> = ({
           );
         })}
       </div>
+
+      {/* Lifetime Evolution, Language & Knowledge Section */}
+      {onOpenEvolutionStudio && (
+        <div className="space-y-3 pt-4 border-t border-[#1B2B30]">
+          <span className="text-[10px] tracking-widest uppercase text-[#7A8E96] font-medium font-mono">
+            Lifetime Evolution & Knowledge
+          </span>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => onOpenEvolutionStudio('horizons')}
+              className="w-full min-h-[52px] p-3.5 rounded-2xl bg-[#132327]/70 hover:bg-[#132327] border border-[#1B2B30] hover:border-[#71F5DB]/40 transition-all cursor-pointer flex items-center justify-between text-left group"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-[#1B2B30] text-[#71F5DB] flex items-center justify-center shrink-0">
+                  <Clock className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-medium text-[#F1F5F9]">1 · 5 · 10 · 20 · 30 Year Horizons & Commitments</div>
+                  <div className="text-xs text-[#7A8E96]">Ageing blueprints, THEN ≠ NOW & multi-decade objectives</div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[#7A8E96] group-hover:text-[#F1F5F9] group-hover:translate-x-0.5 transition-all shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenEvolutionStudio('language')}
+              className="w-full min-h-[52px] p-3.5 rounded-2xl bg-[#132327]/70 hover:bg-[#132327] border border-[#1B2B30] hover:border-[#71F5DB]/40 transition-all cursor-pointer flex items-center justify-between text-left group"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-[#1B2B30] text-[#71F5DB] flex items-center justify-center shrink-0">
+                  <Sliders className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-medium text-[#F1F5F9]">Language, Voice Manners & Sandbox</div>
+                  <div className="text-xs text-[#7A8E96]">Accent locale, anti-repetition memory & Proactive Levels 0–5</div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[#7A8E96] group-hover:text-[#F1F5F9] group-hover:translate-x-0.5 transition-all shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenEvolutionStudio('feed')}
+              className="w-full min-h-[52px] p-3.5 rounded-2xl bg-[#132327]/70 hover:bg-[#132327] border border-[#1B2B30] hover:border-[#71F5DB]/40 transition-all cursor-pointer flex items-center justify-between text-left group"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-[#1B2B30] text-[#71F5DB] flex items-center justify-center shrink-0">
+                  <UploadCloud className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-medium text-[#F1F5F9]">Bulk Multi-Document Feeder</div>
+                  <div className="text-xs text-[#7A8E96]">Feed up to 50 files, large specs & core IZA build sheets</div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[#7A8E96] group-hover:text-[#F1F5F9] group-hover:translate-x-0.5 transition-all shrink-0" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Privacy and Boundaries Section */}
       <div className="space-y-3 pt-4 border-t border-[#1B2B30]">

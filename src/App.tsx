@@ -41,10 +41,13 @@ import {
   Settings,
   Compass,
   Sun,
-  Calendar
+  Calendar,
+  Clock,
+  BookOpen
 } from 'lucide-react';
 import { audioEngine } from './lib/audio';
 import { LiveVoiceModal } from './components/LiveVoiceModal';
+import { primeAudioHardware } from './lib/live-audio';
 import { VisualUploadModal } from './components/VisualUploadModal';
 import { EntityDrawer } from './components/EntityDrawer';
 import { AudioTranscribeModal } from './components/AudioTranscribeModal';
@@ -79,6 +82,7 @@ import { MomentDetailModal } from './components/life/MomentDetailModal';
 import { VisualDeletionConfirmationModal } from './components/life/VisualDeletionConfirmationModal';
 import { ApiAgentsDashboard } from './components/ApiAgentsDashboard';
 import { EarlyAccessLandingModal } from './components/life/EarlyAccessLandingModal';
+import { IzaEvolutionStudioModal } from './components/life/IzaEvolutionStudioModal';
 
 export default function App() {
   const [time, setTime] = useState(new Date());
@@ -149,6 +153,10 @@ export default function App() {
   const [confidantActive, setConfidantActive] = useState(true);
   const [threatActive, setThreatActive] = useState(false);
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
+  const openLiveVoice = () => {
+    primeAudioHardware();
+    setLiveVoiceOpen(true);
+  };
   const [visualUploadOpen, setVisualUploadOpen] = useState(false);
   const [entityDrawerOpen, setEntityDrawerOpen] = useState(false);
   const [audioTranscribeOpen, setAudioTranscribeOpen] = useState(false);
@@ -169,6 +177,12 @@ export default function App() {
   const [universalSearchOpen, setUniversalSearchOpen] = useState(false);
   const [ritualsOpen, setRitualsOpen] = useState(false);
   const [earlyAccessOpen, setEarlyAccessOpen] = useState(false);
+  const [evolutionStudioOpen, setEvolutionStudioOpen] = useState(false);
+  const [evolutionTab, setEvolutionTab] = useState<'horizons' | 'language' | 'feed'>('horizons');
+  const openEvolutionStudio = (tab: 'horizons' | 'language' | 'feed' = 'horizons') => {
+    setEvolutionTab(tab);
+    setEvolutionStudioOpen(true);
+  };
   const [medicalDisclaimerOpen, setMedicalDisclaimerOpen] = useState(() => {
     if (typeof window !== 'undefined') {
       return localStorage.getItem('iza_disclaimer_accepted') !== 'true';
@@ -742,12 +756,21 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => setLiveVoiceOpen(true)}
+              onClick={openLiveVoice}
               className="flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-[#71F5DB] hover:bg-[#5ce8cd] text-[#06201B] text-xs font-semibold transition-colors cursor-pointer shadow-none"
               title="Talk with IZA (Live Voice)"
             >
               <Mic className="w-3.5 h-3.5 text-[#06201B]" />
               <span className="hidden sm:inline">Talk</span>
+            </button>
+
+            <button
+              onClick={() => openEvolutionStudio('horizons')}
+              className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#151E21] hover:bg-[#1D2A2D] border border-[#303737] hover:border-[#71F5DB] text-[#96A3A1] hover:text-[#F3F6F5] text-xs font-medium transition-colors cursor-pointer"
+              title="IZA 1–30 Year Evolution, Language Manners & Multi-Doc Feeder"
+            >
+              <Clock className="w-3.5 h-3.5 text-[#71F5DB]" />
+              <span className="hidden sm:inline">1–30Y & Docs</span>
             </button>
 
             <button
@@ -791,6 +814,7 @@ export default function App() {
                 setLiveVoiceOpen(true);
               }}
               onRefresh={loadMemories}
+              onOpenEvolutionStudio={(tab) => openEvolutionStudio(tab)}
             />
           )}
 
@@ -821,6 +845,7 @@ export default function App() {
               onOpenMedicalDisclaimer={() => setMedicalDisclaimerOpen(true)}
               onPurgeAccount={() => setVaultMemories([])}
               onOpenInThread={(m) => setActiveThreadMoment(m)}
+              onOpenEvolutionStudio={(tab) => openEvolutionStudio(tab)}
             />
           )}
         </main>
@@ -840,7 +865,8 @@ export default function App() {
             anchorMemory(m.content, m.kind, m.meta);
             loadMemories();
           }}
-          onOpenLiveVoice={() => setLiveVoiceOpen(true)}
+          onOpenLiveVoice={openLiveVoice}
+          onOpenBulkFeeder={() => openEvolutionStudio('feed')}
         />
 
         {/* Sovereign Vault Modal with PassphraseSetupScreen (Argon2id) */}
@@ -893,6 +919,15 @@ export default function App() {
           onClose={() => setLiveVoiceOpen(false)}
           onLogMemory={(text) => {
             anchorMemory(text, 'voice');
+            setVaultMemories(prev => [
+              { id: Date.now(), type: 'voice', content: text, time: time.toISOString().split('T')[1].slice(0, 5) },
+              ...prev
+            ]);
+            apiFetch('/api/memories', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ content: text, kind: 'voice', salience: 0.7 })
+            }).catch(err => console.error('Failed to log voice memory to DB:', err));
           }}
         />
 
@@ -925,6 +960,16 @@ export default function App() {
           }}
           onCancel={() => setDeletionIntercept(prev => ({ ...prev, isOpen: false }))}
         />
+
+        {/* IZA 1–30 Year Evolution, Language Manners & Multi-Doc Feeder Studio */}
+        <IzaEvolutionStudioModal
+          isOpen={evolutionStudioOpen}
+          initialTab={evolutionTab}
+          onClose={() => setEvolutionStudioOpen(false)}
+          onKnowledgeUpdated={() => {
+            loadMemories();
+          }}
+        />
       </div>
     );
   }
@@ -945,6 +990,13 @@ export default function App() {
           >
             <Cpu className="w-3 h-3 text-[#71F5DB]" />
             <span>API & AGENTS CONTROL</span>
+          </button>
+          <button
+            onClick={() => openEvolutionStudio('horizons')}
+            className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1A3338] hover:bg-[#22444B] border border-[#71F5DB]/40 text-[#71F5DB] hover:text-white text-[11px] font-mono transition-all cursor-pointer"
+          >
+            <BookOpen className="w-3 h-3 text-[#71F5DB]" />
+            <span>1–30Y & DOC FEEDER</span>
           </button>
         </div>
         <button 
@@ -1080,7 +1132,7 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setLiveVoiceOpen(true)}
+            onClick={openLiveVoice}
             className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/50 font-bold transition-all shadow-[0_0_15px_rgba(6,182,212,0.25)] hover:shadow-[0_0_20px_rgba(6,182,212,0.4)] cursor-pointer"
             title="Launch Gemini 3.8 Live Duplex Voice & Multimodal Rear Camera Stream"
           >
@@ -1795,7 +1847,7 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button 
-                    onClick={() => setLiveVoiceOpen(true)}
+                    onClick={openLiveVoice}
                     className="text-[9px] bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30 px-2 py-0.5 rounded border border-cyan-500/40 flex items-center gap-1 cursor-pointer font-bold"
                   >
                     <Mic className="w-2.5 h-2.5" />
@@ -1932,22 +1984,7 @@ export default function App() {
         <span className="hidden sm:inline">Ln 24, Col 12</span>
       </footer>
 
-      {/* Real-time Voice Conversation with Gemini 3.8 Live API */}
-      <LiveVoiceModal 
-        isOpen={liveVoiceOpen} 
-        onClose={() => setLiveVoiceOpen(false)}
-        onLogMemory={(text) => {
-          setVaultMemories(prev => [
-            { id: Date.now(), type: 'voice', content: text, time: time.toISOString().split('T')[1].slice(0, 5) },
-            ...prev
-          ]);
-          apiFetch('/api/memories', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: text, kind: 'voice', salience: 0.7 })
-          }).catch(err => console.error('Failed to log voice memory to DB:', err));
-        }}
-      />
+
 
       {/* Multi-Modal Visual Ingestion Modal (Photos, Diagrams, Field Notes) */}
       <VisualUploadModal
@@ -2091,7 +2128,8 @@ export default function App() {
           anchorMemory(m.content, m.kind, m.meta);
           loadMemories();
         }}
-        onOpenLiveVoice={() => setLiveVoiceOpen(true)}
+        onOpenLiveVoice={openLiveVoice}
+        onOpenBulkFeeder={() => openEvolutionStudio('feed')}
       />
 
       {/* Sovereign Vault Modal with PassphraseSetupScreen (Argon2id) */}
@@ -2112,7 +2150,7 @@ export default function App() {
           onContinueFromMoment={(content) => {
             setConfidantInput(content);
             setActiveDetailMoment(null);
-            setLiveVoiceOpen(true);
+            openLiveVoice();
           }}
           onOpenInThread={(m) => {
             setActiveDetailMoment(null);
@@ -2148,6 +2186,16 @@ export default function App() {
           setDeletionIntercept(prev => ({ ...prev, isOpen: false }));
         }}
         onCancel={() => setDeletionIntercept(prev => ({ ...prev, isOpen: false }))}
+      />
+
+      {/* IZA 1–30 Year Evolution, Language Manners & Multi-Doc Feeder Studio */}
+      <IzaEvolutionStudioModal
+        isOpen={evolutionStudioOpen}
+        initialTab={evolutionTab}
+        onClose={() => setEvolutionStudioOpen(false)}
+        onKnowledgeUpdated={() => {
+          loadMemories();
+        }}
       />
     </div>
   );

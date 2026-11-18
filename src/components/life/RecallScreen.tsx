@@ -3,6 +3,7 @@ import { Search, Loader2, Sparkles, ArrowRight, FileText, User, MessageSquare, C
 import { MomentItem } from './HomeScreen';
 import { groupMemoriesByDate } from '../../lib/date-groups';
 import { MomentDetailModal } from './MomentDetailModal';
+import { apiFetch } from '../../lib/api';
 
 interface RecallScreenProps {
   moments: MomentItem[];
@@ -133,7 +134,7 @@ export const RecallScreen: React.FC<RecallScreenProps> = ({
       }
 
       // 2. Synthesize an empathetic direct answer with IZA
-      const answerRes = await fetch('/api/gemini/chat', {
+      const answerRes = await apiFetch('/api/gemini/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -141,8 +142,9 @@ export const RecallScreen: React.FC<RecallScreenProps> = ({
         })
       });
       const answerData = await answerRes.json();
-      if (answerData?.reply) {
-        setRecallAnswer(answerData.reply);
+      const synthesizedAnswer = answerData?.reply || answerData?.text || answerData?.response;
+      if (synthesizedAnswer) {
+        setRecallAnswer(synthesizedAnswer);
       }
     } catch (err) {
       console.error('Error during recall search:', err);

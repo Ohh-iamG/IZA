@@ -5,8 +5,10 @@ import {
   Radio, 
   X, 
   Volume2, 
+  VolumeX,
   Zap, 
   Sparkles, 
+  Shield,
   ShieldAlert,
   Send,
   Loader2,
@@ -30,6 +32,7 @@ import {
   FileText
 } from 'lucide-react';
 import { GeminiLiveClient } from '../lib/live-audio';
+import { apiFetch } from '../lib/api';
 
 export interface VoiceTurn {
   sender: 'user' | 'iza';
@@ -97,6 +100,8 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
   >([]);
   const [inputVolume, setInputVolume] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [engineMode, setEngineMode] = useState<'sovereign' | 'neural'>('sovereign');
+  const [statusNotice, setStatusNotice] = useState<string | null>('Sovereign Voice Companion active • 100% private, zero cloud token costs');
   const [micActive, setMicActive] = useState(false);
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [textInput, setTextInput] = useState('');
@@ -129,6 +134,8 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
   const [framesStreamedCount, setFramesStreamedCount] = useState(0);
   const [dynamicOpening, setDynamicOpening] = useState<string | null>(null);
   const [relationshipSignals, setRelationshipSignals] = useState<any>(null);
+  const [activeHorizonBadge, setActiveHorizonBadge] = useState<string>('1Y');
+  const [activeLocale, setActiveLocale] = useState<string>('en-AU');
 
   const clientRef = useRef<GeminiLiveClient | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -339,9 +346,23 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
           setLastAnchoredNotice((current) => (current === mem.content ? null : current));
         }, 5000);
       },
+      onCreditNotice: (msg) => {
+        setStatusNotice(msg);
+        setEngineMode('sovereign');
+      },
+      onNotice: (msg) => {
+        setStatusNotice(msg);
+      },
+      onSpeechText: (spokenText) => {
+        setOutputTranscript(spokenText);
+        setTranscriptHistory((prev) => {
+          const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          return [...prev, { sender: 'iza', text: spokenText, time }];
+        });
+      },
       onError: (err) => {
-        console.error('Live Voice Error:', err);
-        if (!err.toLowerCase().includes('microphone')) {
+        console.warn('Live Voice notice:', err);
+        if (!err.toLowerCase().includes('microphone') && !err.toLowerCase().includes('credit') && !err.toLowerCase().includes('prepayment') && !err.toLowerCase().includes('billing')) {
           setErrorMessage(err);
         }
       },
@@ -351,15 +372,116 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
       onDynamicOpening: (opening, _isFirstEver, signals) => {
         setDynamicOpening(opening);
         setRelationshipSignals(signals);
+        if (signals?.languageConfig?.locale) {
+          setActiveLocale(signals.languageConfig.locale);
+          client.setLocale(signals.languageConfig.locale);
+        }
+        if (signals?.activeHorizon) {
+          const mapLabel: Record<string, string> = {
+            year_1: '1Y',
+            year_5: '5Y',
+            year_10: '10Y',
+            year_20: '20Y',
+            year_30: '30Y',
+          };
+          setActiveHorizonBadge(mapLabel[signals.activeHorizon] || '1Y');
+        }
+        setOutputTranscript(opening);
+        setTranscriptHistory((prev) => {
+          if (prev.length === 0) {
+            const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            return [{ sender: 'iza', text: opening, time }];
+          }
+          return prev;
+        });
       },
-    });
+    }, engineMode);
 
     clientRef.current = client;
+    apiFetch('/api/iza/evolution')
+      .then((r) => r.json())
+      .then((evo) => {
+        if (evo?.languageConfig?.locale) {
+          setActiveLocale(evo.languageConfig.locale);
+          client.setLocale(evo.languageConfig.locale);
+        }
+        if (evo?.activeHorizon) {
+          const mapLabel: Record<string, string> = {
+            year_1: '1Y',
+            year_5: '5Y',
+            year_10: '10Y',
+            year_20: '20Y',
+            year_30: '30Y',
+          };
+          setActiveHorizonBadge(mapLabel[evo.activeHorizon] || '1Y');
+        }
+      })
+      .catch(() => {});
+
     client.connect().catch((err) => {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to connect to Live API');
+      console.warn('Client connect notice:', err);
     });
 
+    // Continuous SpeechRecognition fallback: ensures user speech is transcribed and IZA speaks back even if upstream live socket is in sovereign mode
+    let recognition: any = null;
+    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (SpeechRec) {
+      try {
+        recognition = new SpeechRec();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = activeLocale || 'en-AU';
+
+        recognition.onresult = (event: any) => {
+          let interim = '';
+          let final = '';
+          for (let i = event.resultIndex; i < event.results.length; ++i) {
+            if (event.results[i].isFinal) {
+              final += event.results[i][0].transcript;
+            } else {
+              interim += event.results[i][0].transcript;
+            }
+          }
+
+          const currentText = (final || interim).trim();
+          if (currentText) {
+            setInputTranscript(currentText);
+          }
+
+          if (final.trim().length > 0) {
+            const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            setTranscriptHistory((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.sender === 'user') {
+                return [...prev.slice(0, -1), { sender: 'user', text: final.trim(), time }];
+              }
+              return [...prev, { sender: 'user', text: final.trim(), time }];
+            });
+
+            // Send spoken utterance to server to anchor into vault and speak response aloud!
+            if (clientRef.current) {
+              clientRef.current.sendText(final.trim());
+            }
+          }
+        };
+
+        recognition.onerror = () => {};
+        recognition.onend = () => {
+          if (isOpen) {
+            try { recognition.start(); } catch (_) {}
+          }
+        };
+
+        try {
+          recognition.start();
+        } catch (_) {}
+      } catch (_) {}
+    }
+
     return () => {
+      if (recognition) {
+        try { recognition.stop(); } catch (_) {}
+      }
       stopCameraStream();
       client.disconnect();
       clientRef.current = null;
@@ -441,6 +563,9 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
   const handleSendText = (e: React.FormEvent) => {
     e.preventDefault();
     if (!textInput.trim() || !clientRef.current) return;
+    clientRef.current.unlockAudioContext().catch(() => {});
+    setIsAudioUnlocked(true);
+    setNeedsTouchUnlock(false);
     clientRef.current.sendText(textInput);
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     setTranscriptHistory((prev) => [...prev, { sender: 'user', text: textInput, time }]);
@@ -456,6 +581,21 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
     setTimeout(() => {
       setLastAnchoredNotice((current) => (current === text ? null : current));
     }, 4000);
+  };
+
+  const handleSwitchEngine = (newMode: 'sovereign' | 'neural') => {
+    setEngineMode(newMode);
+    setErrorMessage(null);
+    if (newMode === 'sovereign') {
+      setStatusNotice('Sovereign Voice Companion active • 100% private, zero cloud token costs');
+    } else {
+      setStatusNotice('Connecting to Gemini 3.8 Neural Live duplex stream...');
+    }
+    if (clientRef.current) {
+      clientRef.current.setMode(newMode);
+      clientRef.current.disconnect();
+      clientRef.current.connect().catch(() => {});
+    }
   };
 
   if (!isOpen) return null;
@@ -522,18 +662,74 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
             </div>
             <div>
               <div className="font-bold text-slate-100 flex items-center gap-2 text-xs sm:text-sm tracking-wide">
-                <span>GEMINI 3.8 LIVE</span>
-                <span className="text-[10px] bg-[#71F5DB]/15 text-[#71F5DB] border border-[#71F5DB]/30 px-1.5 py-0.5 rounded font-mono">
-                  {isCameraActive ? 'VISION' : 'DUPLEX'}
+                <span>{engineMode === 'sovereign' ? 'SOVEREIGN VOICE COMPANION' : 'GEMINI 3.8 LIVE'}</span>
+                <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono border ${
+                  engineMode === 'sovereign'
+                    ? 'bg-[#71F5DB]/15 text-[#71F5DB] border-[#71F5DB]/40'
+                    : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
+                }`}>
+                  {engineMode === 'sovereign' ? `ON-DEVICE · ${activeHorizonBadge}` : (isCameraActive ? 'VISION' : 'DUPLEX')}
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 font-mono mt-0.5 truncate">
-                Sub-second live audio link • Sovereign continuous memory
+                {engineMode === 'sovereign'
+                  ? `Private conversational speech (${activeLocale}) · Grounded in fed documents`
+                  : 'Sub-second neural audio duplex link · Cloud streaming'}
               </p>
             </div>
           </div>
           
           <div className="flex items-center gap-1.5">
+            {/* Engine Mode Toggle */}
+            <div className="flex items-center gap-1 p-0.5 bg-slate-950/80 rounded-lg border border-slate-800 text-[10px] font-mono">
+              <button
+                type="button"
+                onClick={() => handleSwitchEngine('sovereign')}
+                className={`px-2 py-1 rounded flex items-center gap-1 transition cursor-pointer ${
+                  engineMode === 'sovereign'
+                    ? 'bg-[#151E21] text-[#71F5DB] border border-[#303737] font-semibold shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="Sovereign: 100% private, on-device voice synthesis, zero cloud API fees"
+              >
+                <Shield className="w-3 h-3 text-[#71F5DB]" />
+                <span className="hidden sm:inline">Sovereign</span>
+                <span className="sm:hidden">Sov</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchEngine('neural')}
+                className={`px-2 py-1 rounded flex items-center gap-1 transition cursor-pointer ${
+                  engineMode === 'neural'
+                    ? 'bg-[#151E21] text-cyan-300 border border-[#303737] font-semibold shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="Gemini Live: Neural duplex stream (requires AI Studio billing credits)"
+              >
+                <Zap className="w-3 h-3 text-cyan-400" />
+                <span className="hidden sm:inline">Gemini Live</span>
+                <span className="sm:hidden">Live</span>
+              </button>
+            </div>
+
+            {/* Speaker Sound Test & Audio Unlock Button */}
+            <button
+              type="button"
+              onClick={() => {
+                if (clientRef.current) {
+                  clientRef.current.testAudio();
+                  setIsAudioUnlocked(true);
+                  setNeedsTouchUnlock(false);
+                }
+              }}
+              className="flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-[#71F5DB]/40 bg-[#71F5DB]/10 hover:bg-[#71F5DB]/20 text-[#71F5DB] font-mono transition cursor-pointer active:scale-95"
+              title="Test speaker audio: plays chime & confirms voice output"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-[#71F5DB]" />
+              <span className="hidden sm:inline">TEST SOUND</span>
+              <span className="sm:hidden">SOUND</span>
+            </button>
+
             {/* Live Camera Stream Toggle */}
             <button
               onClick={toggleCamera}
@@ -580,7 +776,7 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
               }`}
             >
               <Radio className={`w-3.5 h-3.5 ${sessionStatus === 'connected' || sessionStatus === 'listening' || sessionStatus === 'speaking' ? 'text-[#71F5DB] animate-pulse' : 'text-slate-400'}`} />
-              <span>LIVE DUPLEX</span>
+              <span>LIVE VOICE</span>
               {sessionStatus !== 'disconnected' && (
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping ml-0.5" />
               )}
@@ -631,23 +827,34 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
           )}
         </div>
 
-        {/* Error Message Banner */}
+        {/* Sovereign Mode / Status Notice Banner */}
+        {statusNotice && (
+          <div className="bg-[#151E21]/95 border-b border-[#303737] px-3 py-2 flex items-center justify-between text-xs text-[#71F5DB] animate-in fade-in">
+            <div className="flex items-center gap-2 truncate">
+              <Sparkles className="w-4 h-4 text-[#71F5DB] shrink-0 animate-pulse" />
+              <span className="truncate">{statusNotice}</span>
+            </div>
+            <button
+              onClick={() => setStatusNotice(null)}
+              className="text-[10px] text-slate-400 hover:text-slate-200 ml-2 cursor-pointer font-mono"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Real Error Message Banner (Only for real hardware/network errors) */}
         {errorMessage && (
-          <div className="bg-amber-950/90 border-b border-amber-500/50 px-3 py-2 flex items-center justify-between text-xs text-amber-200">
+          <div className="bg-amber-950/90 border-b border-amber-500/50 text-amber-200 px-3 py-2 flex items-center justify-between text-xs">
             <div className="flex items-center gap-2 truncate">
               <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
               <span className="truncate">{errorMessage}</span>
             </div>
             <button
-              onClick={() => {
-                setErrorMessage(null);
-                if (clientRef.current) {
-                  clientRef.current.connect().catch((e) => setErrorMessage(e.message || 'Connection failed'));
-                }
-              }}
-              className="text-[10px] text-amber-400 hover:text-amber-200 underline shrink-0 font-mono ml-2 cursor-pointer"
+              onClick={() => setErrorMessage(null)}
+              className="text-[10px] text-amber-400 hover:underline shrink-0 font-mono ml-2 cursor-pointer"
             >
-              Retry
+              Dismiss
             </button>
           </div>
         )}
@@ -977,7 +1184,17 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
             {!isCameraActive && (
               <div className="p-5 bg-slate-950/70 border-b border-slate-800 flex flex-col items-center justify-center relative overflow-hidden">
                 {/* Audio Visualizer Orb */}
-                <div className="relative my-2 flex items-center justify-center">
+                <div 
+                  onClick={() => {
+                    if (clientRef.current) {
+                      clientRef.current.testAudio();
+                      setIsAudioUnlocked(true);
+                      setNeedsTouchUnlock(false);
+                    }
+                  }}
+                  className="relative my-2 flex items-center justify-center cursor-pointer group"
+                  title="Click orb to test speaker chime & voice"
+                >
                   <div 
                     className={`absolute rounded-full transition-all duration-300 ${
                       sessionStatus === 'speaking'
@@ -1012,6 +1229,23 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
                     )}
                   </div>
                 </div>
+
+                {/* Quick Speaker Audio Test Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (clientRef.current) {
+                      clientRef.current.testAudio();
+                      setIsAudioUnlocked(true);
+                      setNeedsTouchUnlock(false);
+                    }
+                  }}
+                  className="my-1 flex items-center gap-1.5 px-3 py-1 bg-[#71F5DB]/15 hover:bg-[#71F5DB]/25 text-[#71F5DB] border border-[#71F5DB]/40 rounded-full text-[11px] font-mono cursor-pointer transition active:scale-95 shadow-sm"
+                  title="Play speaker chime & voice test"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  <span>TAP TO TEST SPEAKER SOUND</span>
+                </button>
 
                 {/* Dynamic Status Label */}
                 <div className="text-center mt-2">
@@ -1074,6 +1308,22 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
                     <div className="p-3.5 bg-[#151E21] border border-[#303737] rounded-2xl max-w-sm mx-auto text-[#F3F6F5] text-sm leading-relaxed shadow-sm">
                       <p className="text-[10px] uppercase font-mono tracking-wider text-[#71F5DB] mb-1">IZA Opening</p>
                       <p className="italic">"{dynamicOpening}"</p>
+                      <div className="mt-2 pt-1.5 border-t border-[#303737] flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (clientRef.current) {
+                              clientRef.current.unlockAudioContext().catch(() => {});
+                              setIsAudioUnlocked(true);
+                              clientRef.current.speakBrowserVoice(dynamicOpening);
+                            }
+                          }}
+                          className="text-[#71F5DB] hover:text-white text-[10px] font-mono transition-colors cursor-pointer flex items-center gap-1.5 bg-[#71F5DB]/10 hover:bg-[#71F5DB]/20 px-2.5 py-1 rounded border border-[#71F5DB]/30 active:scale-95"
+                        >
+                          <Volume2 className="w-3.5 h-3.5 text-[#71F5DB]" />
+                          <span>Tap to Hear Voice</span>
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <span>Speak naturally or ask about past moments. IZA responds in voice.</span>
@@ -1100,6 +1350,25 @@ export function LiveVoiceModal({ isOpen, onClose, onLogMemory }: LiveVoiceModalP
                     }`}
                   >
                     {item.text}
+                    {item.sender === 'iza' && (
+                      <div className="mt-2 pt-1.5 border-t border-[#303737]/70 flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (clientRef.current) {
+                              clientRef.current.unlockAudioContext().catch(() => {});
+                              setIsAudioUnlocked(true);
+                              clientRef.current.speakBrowserVoice(item.text);
+                            }
+                          }}
+                          className="text-[#71F5DB] hover:text-white text-[10px] font-mono transition-colors cursor-pointer flex items-center gap-1 bg-[#71F5DB]/10 hover:bg-[#71F5DB]/20 px-2 py-0.5 rounded border border-[#71F5DB]/30 active:scale-95"
+                          title="Speak this response aloud"
+                        >
+                          <Volume2 className="w-3 h-3 text-[#71F5DB]" />
+                          <span>Hear Out Loud</span>
+                        </button>
+                      </div>
+                    )}
                     {item.sender === 'user' && onLogMemory && (
                       <div className="mt-1 pt-1 border-t border-slate-700/50 flex items-center justify-between text-[10px] font-mono">
                         {anchoredMemoriesSet.has(item.text.trim()) ? (

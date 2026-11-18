@@ -19,6 +19,7 @@ interface HomeScreenProps {
   onOpenInThread?: (moment: MomentItem) => void;
   onContinueChat?: (prompt: string) => void;
   onRefresh?: () => void;
+  onOpenEvolutionStudio?: (tab: 'horizons' | 'language' | 'feed') => void;
 }
 
 type PulseTab = 'now' | 'today' | 'next' | 'attention';
@@ -28,10 +29,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onMomentClick,
   onOpenInThread,
   onContinueChat,
+  onOpenEvolutionStudio,
 }) => {
   const [pulseTab, setPulseTab] = useState<PulseTab>('now');
   const [greeting, setGreeting] = useState('');
   const [dateString, setDateString] = useState('');
+  const [activeHorizonLabel, setActiveHorizonLabel] = useState<string | null>(null);
   const [selectedThreadMoment, setSelectedThreadMoment] = useState<MomentItem | null>(null);
 
   useEffect(() => {
@@ -54,6 +57,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       .then((data) => {
         if (data?.opening) {
           setGreeting(data.opening);
+        }
+        const horizonLbl = data?.signals?.horizonBlueprint?.yearsLabel || data?.activeHorizon;
+        if (horizonLbl) {
+          setActiveHorizonLabel(String(horizonLbl).replace('_', ' ').toUpperCase());
         }
       })
       .catch((err) => console.warn('Could not load dynamic greeting:', err));
@@ -129,7 +136,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </button>
             ))}
           </div>
-          <span className="text-[10px] text-[#5A6E76] font-mono">PULSE</span>
+          <span className="text-[10px] text-[#5A6E76] font-mono">
+            {activeHorizonLabel ? `PULSE · ${activeHorizonLabel}` : 'PULSE'}
+          </span>
         </div>
 
         {/* Pulse Content based on selected tab */}
@@ -138,9 +147,29 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <p className="text-base text-[#F1F5F9] font-light leading-relaxed">
               Your day is calm and grounded. Moments you capture today will gently connect to your life threads.
             </p>
-            <div className="flex items-center gap-2 pt-2 text-xs text-[#96A3A1]">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#71F5DB]" />
-              <span>Voice and files are processed only when you choose to capture them.</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-[#96A3A1]">
+              <div className="flex items-center gap-2">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#71F5DB]" />
+                <span>Voice and files are processed only when you choose to capture them.</span>
+              </div>
+              {onOpenEvolutionStudio && (
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenEvolutionStudio('horizons')}
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#151E21] hover:bg-[#1B2B30] border border-[#303737] hover:border-[#71F5DB]/50 text-xs text-[#71F5DB] font-medium transition-colors cursor-pointer"
+                  >
+                    1–30Y Horizons & Language
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenEvolutionStudio('feed')}
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#151E21] hover:bg-[#1B2B30] border border-[#303737] hover:border-[#71F5DB]/50 text-xs text-[#F1F5F9] font-medium transition-colors cursor-pointer"
+                  >
+                    Feed Docs
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
