@@ -1,41 +1,61 @@
-APP REVIEWER NOTES — INTEGRATED COMPLIANCE & ACCESSIBILITY MATRIX
-APPLICATION IDENTIFIER: IZA LIFE
-VERSION SUBMITTING: 1.0.0
-BUILD TARGET STATUS: USER-INITIATED REACTIVE ARCHITECTURE
-1. MANDATORY REVIEWER AUTHENTICATION & ACCESS TOKENS
-To fully verify the operational endpoints and multi-modal sandbox pipelines of IZA LIFE without data collisions, please utilize the dedicated reviewer testing profile credentials below:
-• TEST USERNAME / EMAIL: review-tester@izalife.app
-• TEST SECURE PASSWORD:  ReviewValid2026!
-• SECURE VAULT PASSPHRASE: SovereignRecall2026
-Note on Local Cryptographic Verification: The Vault Passphrase is utilized entirely on-device by local key-derivation scripts (PBKDF2 / Argon2id) to compute the local decryption keys. It cannot be reset or verified by our server database. Please enter the passphrase exactly as typed above to inspect the pre-seeded 'Vault' asset grid.
-2. COMPLIANCE & APP SCOPE DECLARATION (GUIDELINES 2.5.4, 5.1.1 & 5.1.2)
-• COVERT TRACKING PROHIBITION SAFEGUARD: IZA LIFE is strictly an on-demand, user-initiated personal wellness, journaling, and memory recall companion. The application contains NO continuous background listening loops, NO automated telemetry tracker logs, and NO proactive welfare or diagnostic monitoring systems.
-• HARDWARE INTERACTION COMPLIANCE: The application processes voice captures ("Talk") and multimedia documents ("See", "Add") exclusively when the user explicitly taps a front-end touch control.
-• ON-DEMAND REACTIVE BACKEND: Data collection behaves strictly on a reactive model. When a user logs an entry regarding daily routines, it is categorized inside their private timeline for personal recall only. No proactive tracking or cross-account shared indexing is executed.
-3. STEP-BY-STEP TESTING WORKFLOW FOR APP STORE REVIEWERS
-STEP A: VERIFY USER-INITIATED SYSTEM ACCESS TOKENS (THE "+" CAPTURE PIPELINE)
-1. Initialize the app and authenticate using the credentials provided in Section 1.
-2. From the core bottom navigation bar, tap the central aqua "+" control icon.
+# App Reviewer Notes — Integrated Compliance & Accessibility Matrix
+
+* **Application Identifier:** IZA LIFE
+* **Version Submitting:** 1.0.0
+* **Build Target Status:** User-Initiated Reactive Architecture
+
+---
+
+## 1. Mandatory Reviewer Authentication & Access Tokens
+
+To fully verify the operational endpoints and multi-modal sandbox pipelines of **IZA LIFE** without data collisions, please utilize the dedicated reviewer testing profile credentials below:
+
+* **Test Username / Email:** `support@izalife.app`
+* **Test Secure Password:** `[REDACTED — STORED IN APP STORE CONNECT]`
+* **Secure Vault Passphrase:** `[REDACTED — STORED IN APP STORE CONNECT]`
+
+> **Note on Local Cryptographic Verification:** The Vault Passphrase is utilized entirely on-device by local key-derivation scripts (`PBKDF2` / `Argon2id`) to compute the local decryption keys. It cannot be reset or verified by our server database. Enter the passphrase exactly as provided in App Store Connect to inspect the pre-seeded **Vault** asset grid.
+
+---
+
+## 2. Compliance & App Scope Declaration (Guidelines 2.5.4, 5.1.1 & 5.1.2)
+
+* **Covert Tracking Prohibition Safeguard:** IZA LIFE is strictly an on-demand, user-initiated personal wellness, journaling, and memory recall companion. The application contains **no** continuous background listening loops, **no** automated telemetry tracker logs, and **no** proactive welfare or diagnostic monitoring systems.
+* **Hardware Interaction Compliance:** The application processes voice captures (**Talk**) and multimedia documents (**See**, **Add**) exclusively when the user explicitly taps a front-end touch control.
+* **On-Demand Reactive Backend:** Data collection behaves strictly on a reactive model. When a user logs an entry regarding daily routines, it is categorized inside their private timeline for personal recall only. No proactive tracking or cross-account shared indexing is executed.
+
+---
+
+## 3. Step-by-Step Testing Workflow for App Store Reviewers
+
+### Step A: Verify User-Initiated System Access Tokens (The `+` Capture Pipeline)
+1. Initialize the app and authenticate using the reviewer credentials provided in Section 1.
+2. From the core bottom navigation bar, tap the central aqua **`+`** control icon.
 3. Observe that the current background view shifts cleanly behind a soft system blur, while the capture menu panel stays interactive above the frame.
-4. Select the "Talk" or "See" action rows. This triggers the native OS microphone/camera permission prompts.
-5. Review the descriptive strings inside the permission prompt. They explicitly confirm that sensors operate strictly on-demand for manual captures, satisfying Guideline 5.1.1 data-use clarity.
-STEP B: TESTING RECALL SEMANTIC VECTOR ENGINE MODES
-1. Navigate to the "RECALL" tab using the bottom navigation bar.
-2. Tap the search field and type a conversational query (e.g., "Show me my travel insurance policy").
-3. The app queries the user-scoped vector layer (pgvector similarity search) and returns the pre-seeded user moment file in the detail view.
-STEP C: TESTING ZERO-KNOWLEDGE ENCRYPTION & DELETION INTERCEPTS
-1. Navigate to the "ME" tab on the bottom navigation bar.
-2. Select the "Vault" category.
-3. Enter the required encryption passphrase: SovereignRecall2026
+4. Select the **Talk** or **See** action rows to trigger the native OS microphone/camera permission prompts.
+5. Review the descriptive strings inside the permission prompt, confirming that sensors operate strictly on-demand for manual captures (Guideline 5.1.1 data-use clarity).
+
+### Step B: Testing Recall Semantic Vector Engine Modes
+1. Navigate to the **Recall** tab using the bottom navigation bar.
+2. Tap the search field and enter a conversational query (e.g., *"Show me my travel insurance policy"*).
+3. The app queries the user-scoped vector layer (`pgvector` similarity search) and returns the pre-seeded user moment file in the detail view.
+
+### Step C: Testing Zero-Knowledge Encryption & Deletion Intercepts
+1. Navigate to the **Me** tab on the bottom navigation bar.
+2. Select the **Vault** category.
+3. Enter the required encryption passphrase provided in App Store Connect.
 4. Once local key derivation completes, the encrypted Vault items will render on screen.
 5. Select an item and trigger a delete/forget command.
-6. Note that a physical confirmation dialog/slider intercepts the action immediately, requiring manual confirmation before executing a cascading deletion across database tables.
-4. CRITICAL PRIVACY & ACCOUNT REMOVAL COMPLIANCE
-• COMPLETE ACCOUNT DELETION: Users can trigger a total profile wipe from the Privacy settings path inside the "ME" tab. This initiates an immediate cascading deletion, removing all user records, text entries, media attachments, and vector embeddings from both server storage and local device cache (IndexedDB).
-• ZERO THIRD-PARTY AD/TRACKING RUNTIMES: This app utilizes no external marketing analytics SDKs, advertising engines, or cross-app tracking software (Guideline 5.1.2).
-For live engineering support during app review, contact: support@izalife.app
+6. Confirm that a physical confirmation dialog/slider intercepts the action immediately, requiring manual confirmation before executing a cascading deletion across database tables.
 
-Quick Final Checks Before Pasting Into App Store Connect:
+---
 
-• Keep out of GitHub: Paste this only into App Store Connect → App Review Information → Notes (never commit test passwords to your GitHub repo).
-• Seed the test account: Ensure review-tester@izalife.app has at least one sample travel insurance policy in Recall and one encrypted item in Vault (SovereignRecall2026) before clicking Submit for Review.
+## 4. Critical Privacy & Account Removal Compliance
+
+* **Complete Account Deletion:** Users can trigger a total profile wipe from the Privacy settings path inside the **Me** tab. This initiates an immediate cascading deletion, removing all user records, text entries, media attachments, and vector embeddings from both server storage and local device cache (`IndexedDB`).
+* **Zero Third-Party Ad/Tracking Runtimes:** This app utilizes no external marketing analytics SDKs, advertising engines, or cross-app tracking software (Guideline 5.1.2).
+
+---
+
+**Live Engineering Support:** For assistance during active app review, contact `support@izalife.app`.
+
