@@ -14,13 +14,13 @@ To fully verify the operational endpoints and multi-modal sandbox pipelines of *
 * **Test Secure Password:** `[REDACTED — STORED IN APP STORE CONNECT]`
 * **Secure Vault Passphrase:** `[REDACTED — STORED IN APP STORE CONNECT]`
 
-> **Note on Local Cryptographic Verification:** The Vault Passphrase is utilized entirely on-device by local key-derivation scripts (`PBKDF2` / `Argon2id`) to compute the local decryption keys. It cannot be reset or verified by our server database. Enter the passphrase exactly as provided in App Store Connect to inspect the pre-seeded **Vault** asset grid.
+> **Note on Local Cryptographic Verification:** The Vault Passphrase is utilized entirely on-device by local key-derivation scripts (PBKDF2 / Argon2id) to compute the local decryption keys. It cannot be reset or verified by our server database. Please enter the passphrase exactly as typed in App Store Connect to inspect the pre-seeded **Vault** asset grid.
 
 ---
 
 ## 2. Compliance & App Scope Declaration (Guidelines 2.5.4, 5.1.1 & 5.1.2)
 
-* **Covert Tracking Prohibition Safeguard:** IZA LIFE is strictly an on-demand, user-initiated personal wellness, journaling, and memory recall companion. The application contains **no** continuous background listening loops, **no** automated telemetry tracker logs, and **no** proactive welfare or diagnostic monitoring systems.
+* **Covert Tracking Prohibition Safeguard:** IZA LIFE is strictly an on-demand, user-initiated personal wellness, journaling, and memory recall companion. The application contains **NO** continuous background listening loops, **NO** automated telemetry tracker logs, and **NO** proactive welfare or diagnostic monitoring systems.
 * **Hardware Interaction Compliance:** The application processes voice captures (**Talk**) and multimedia documents (**See**, **Add**) exclusively when the user explicitly taps a front-end touch control.
 * **On-Demand Reactive Backend:** Data collection behaves strictly on a reactive model. When a user logs an entry regarding daily routines, it is categorized inside their private timeline for personal recall only. No proactive tracking or cross-account shared indexing is executed.
 
@@ -29,15 +29,15 @@ To fully verify the operational endpoints and multi-modal sandbox pipelines of *
 ## 3. Step-by-Step Testing Workflow for App Store Reviewers
 
 ### Step A: Verify User-Initiated System Access Tokens (The `+` Capture Pipeline)
-1. Initialize the app and authenticate using the reviewer credentials provided in Section 1.
+1. Initialize the app and authenticate using `support@izalife.app` and the credentials provided in App Store Connect.
 2. From the core bottom navigation bar, tap the central aqua **`+`** control icon.
 3. Observe that the current background view shifts cleanly behind a soft system blur, while the capture menu panel stays interactive above the frame.
-4. Select the **Talk** or **See** action rows to trigger the native OS microphone/camera permission prompts.
-5. Review the descriptive strings inside the permission prompt, confirming that sensors operate strictly on-demand for manual captures (Guideline 5.1.1 data-use clarity).
+4. Select the **Talk** or **See** action rows. This triggers the native OS microphone/camera permission prompts.
+5. Review the descriptive strings inside the permission prompt. They explicitly confirm that sensors operate strictly on-demand for manual captures, satisfying **Guideline 5.1.1** data-use clarity.
 
 ### Step B: Testing Recall Semantic Vector Engine Modes
 1. Navigate to the **Recall** tab using the bottom navigation bar.
-2. Tap the search field and enter a conversational query (e.g., *"Show me my travel insurance policy"*).
+2. Tap the search field and type a conversational query (e.g., *"Show me my travel insurance policy"*).
 3. The app queries the user-scoped vector layer (`pgvector` similarity search) and returns the pre-seeded user moment file in the detail view.
 
 ### Step C: Testing Zero-Knowledge Encryption & Deletion Intercepts
@@ -45,17 +45,16 @@ To fully verify the operational endpoints and multi-modal sandbox pipelines of *
 2. Select the **Vault** category.
 3. Enter the required encryption passphrase provided in App Store Connect.
 4. Once local key derivation completes, the encrypted Vault items will render on screen.
-5. Select an item and trigger a delete/forget command.
-6. Confirm that a physical confirmation dialog/slider intercepts the action immediately, requiring manual confirmation before executing a cascading deletion across database tables.
+5. Select an item and trigger a delete or forget command.
+6. Note that a physical confirmation dialog/slider intercepts the action immediately, requiring manual confirmation before executing a cascading deletion across database tables.
 
 ---
 
 ## 4. Critical Privacy & Account Removal Compliance
 
-* **Complete Account Deletion:** Users can trigger a total profile wipe from the Privacy settings path inside the **Me** tab. This initiates an immediate cascading deletion, removing all user records, text entries, media attachments, and vector embeddings from both server storage and local device cache (`IndexedDB`).
-* **Zero Third-Party Ad/Tracking Runtimes:** This app utilizes no external marketing analytics SDKs, advertising engines, or cross-app tracking software (Guideline 5.1.2).
-
----
-
-**Live Engineering Support:** For assistance during active app review, contact `support@izalife.app`.
+* **Complete Account Deletion:** Users can trigger a total profile wipe from the **Privacy** settings path inside the **Me** tab. This initiates an immediate cascading deletion, removing all user records, text entries, media attachments, and vector embeddings from both server storage and local device cache (`IndexedDB`).
+* **Zero Third-Party Ad/Tracking Runtimes:** This app utilizes no external marketing analytics SDKs, advertising engines, or cross-app tracking software (**Guideline 5.1.2**).
+* **Support & Privacy Contacts:**
+  * **Technical & App Review Support:** `support@izalife.app`
+  * **Privacy & Data Sovereignty Inquiries:** `privacy@izalife.app`
 
