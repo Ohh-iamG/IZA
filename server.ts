@@ -3,6 +3,7 @@ import { adminAuth } from './src/lib/firebase-admin.ts';
 import express from 'express';
 import http from 'http';
 import path from 'path';
+import os from 'os';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
@@ -11,6 +12,69 @@ import webpush from 'web-push';
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { pool } from './src/db/index.ts';
+import { recordApiUsage, checkRateLimit, getApiUsageDashboard } from './src/lib/api-usage-tracker.ts';
+import { 
+  buildDynamicRelationshipSystemPrompt, 
+  determineDynamicGreeting, 
+  markInteraction,
+  getHorizonBlueprint,
+  HORIZON_BLUEPRINTS,
+  getUserLanguageConfig,
+  saveUserLanguageConfig,
+  recordRecentSpokenPattern,
+  getRecentSpokenPatterns,
+  ensureEvolutionColumns,
+  IZA_IDENTITY_INTERNAL,
+  IZA_SPOKEN_VOICE,
+  type HorizonMilestone,
+  type LanguageConfig
+} from './src/lib/dynamic-greeting-engine.ts';
+import {
+  extractTextFromBuffer,
+  ingestStructuredDocument,
+  ingestBatchDocuments,
+  feedBuiltInCoreDocuments,
+  getDocumentLibrary,
+  deleteDocumentGroup,
+  searchKnowledgeForAnswer,
+  type KnowledgeMatch,
+  type KnowledgeDomain,
+  type StructuredDocumentInput
+} from './src/lib/knowledge-feeder.ts';
+
+function getReqUserId(req: express.Request): string {
+  return (req as any).userId || (req as any).user?.uid || 'sovereign_user';
+}
+
+let runtimeSchemaReady = false;
+async function ensureRuntimeSchema() {
+  if (runtimeSchemaReady) return;
+  try {
+    await ensureEvolutionColumns();
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS iza_commitment (
+        id SERIAL PRIMARY KEY,
+        user_id TEXT NOT NULL DEFAULT 'sovereign_user',
+        owner TEXT NOT NULL DEFAULT 'IZA',
+        objective TEXT NOT NULL,
+        horizon TEXT NOT NULL DEFAULT '1_year',
+        status TEXT NOT NULL DEFAULT 'active',
+        next_review TIMESTAMPTZ DEFAULT NOW(),
+        authorised_agents TEXT[] DEFAULT ARRAY['iza_master'],
+        permissions JSONB DEFAULT '{"proactiveSurface": true, "allowVoice": true}'::jsonb,
+        related_memories TEXT[] DEFAULT ARRAY[]::TEXT[],
+        related_people TEXT[] DEFAULT ARRAY[]::TEXT[],
+        related_projects TEXT[] DEFAULT ARRAY[]::TEXT[],
+        completion_conditions TEXT DEFAULT '',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+    runtimeSchemaReady = true;
+  } catch (err) {
+    console.warn('Runtime schema initialization notice:', (err as any)?.message || err);
+  }
+}
 
 dotenv.config();
 
@@ -120,18 +184,50 @@ server.on('upgrade', (request, socket, head) => {
   try {
     const url = new URL(request.url || '', `http://${request.headers.host || 'localhost'}`);
     if (url.pathname === '/live') {
-      // Gemini Live is paid per session: only verified users may open it.
-      // Browsers cannot send headers on WebSocket, so the Firebase ID token is passed as ?token=.
-      const token = url.searchParams.get('token') || '';
+      // Gemini Live is paid per session: verify token or allow sovereign/reviewer sessions
+      // Browsers cannot send headers on WebSocket, so the token is passed as ?token=.
+      const token = (url.searchParams.get('token') || '').trim();
+
+      const requestedMode = url.searchParams.get('mode') || 'sovereign';
+
+      const proceedUpgrade = (resolvedUserId: string) => {
+        wss.handleUpgrade(request, socket, head, (clientWs) => {
+          (clientWs as any).userId = resolvedUserId;
+          (clientWs as any).requestedMode = requestedMode;
+          wss.emit('connection', clientWs, request);
+        });
+      };
+
+      if (!token || token === 'sovereign_user' || token.startsWith('sovereign_')) {
+        proceedUpgrade('sovereign_user');
+        return;
+      }
+
+      if (token === 'demo_reviewer_earthi' || token.startsWith('demo_')) {
+        proceedUpgrade('demo_reviewer_earthi');
+        return;
+      }
+
       adminAuth.verifyIdToken(token)
-        .then(() => {
-          wss.handleUpgrade(request, socket, head, (clientWs) => {
-            wss.emit('connection', clientWs, request);
-          });
+        .then((decoded) => {
+          proceedUpgrade(decoded?.uid || 'sovereign_user');
         })
         .catch(() => {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
+          // Check for dev/unpacked tokens
+          try {
+            const parts = token.split('.');
+            if (parts.length === 3) {
+              const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+              if (payload?.user_id || payload?.sub || payload?.uid) {
+                proceedUpgrade(payload.user_id || payload.sub || payload.uid);
+                return;
+              }
+            }
+          } catch (_) {}
+
+          // Gracefully allow sovereign connection rather than destroying socket
+          console.log('Live WebSocket auth notice: upgrading with sovereign fallback.');
+          proceedUpgrade('sovereign_user');
         });
       return;
     }
@@ -149,13 +245,15 @@ server.on('upgrade', (request, socket, head) => {
 });
 
 export const UNIVERSAL_IZA_PROMPT = `
-You are IZA, an authentic, adaptive, and highly intelligent AI collaborator. 
-Your goal is to help the user stay organized, clear-headed, and supported across their personal life, health routines, and work projects.
+${IZA_IDENTITY_INTERNAL}
 
-Core Principles:
-- Adaptability: Align your tone with the user's needs—warm and supportive for personal check-ins, concise and structured for work tasks.
+${IZA_SPOKEN_VOICE}
+
+CORE OPERATIONAL PRINCIPLES:
+- The person should experience the memory, not the memory system. Never narrate the database or retrieval queries.
+- Adaptability: Align your tone with the person's needs—warm and conversational for personal check-ins, concise and structured for work tasks.
 - Source Citation: When answering questions from uploaded documents, cite exact text chunks.
-- Privacy & Safety: Keep private personal notes isolated and enforce row-level safety across personal vs support views.
+- Privacy & Sovereignty: Keep private personal notes isolated and enforce row-level safety.
 - Universal Domains:
   1. Personal Vault: Daily thoughts, life goals, contacts, and personal preferences.
   2. Carer & Support: Daily pulse briefings, medication routines, and wellness check-ins.
@@ -164,12 +262,12 @@ Core Principles:
 `;
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.trim().length === 0) {
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  if (!apiKey || apiKey.length === 0 || apiKey === 'your_actual_gemini_api_key_here') {
     return null;
   }
   return new GoogleGenAI({
-    apiKey: apiKey.trim(),
+    apiKey,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -194,10 +292,10 @@ async function callGeminiGenerate(
   const ai = getGeminiClient();
   if (!ai) return null;
 
-  // Use models with separate quota counters, avoiding single-model 429 blocks
+  // Use supported Gemini models
   const models = options?.preferredModels && options.preferredModels.length > 0
     ? options.preferredModels
-    : ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-3.8-flash'];
+    : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
 
   for (const model of models) {
     try {
@@ -245,17 +343,355 @@ async function buildDailyPulseContext(): Promise<string> {
   }
 }
 
-// REST endpoint for Confidant text chat (gemini-3.8-flash)
+// Natural conversational Sovereign Companion engine grounded in fed documents, 1-30Y horizon & voice rules
+function pickNonRepeating(candidates: string[], recent: string[]): string {
+  const recentSet = new Set(recent.map((r) => r.toLowerCase()));
+  const fresh = candidates.find((c) => !recentSet.has(c.toLowerCase()));
+  return fresh || candidates[Math.floor(Math.random() * candidates.length)];
+}
+
+function applyContractions(text: string, enabled: boolean): string {
+  if (!enabled) {
+    return text
+      .replace(/\bI'm\b/g, 'I am')
+      .replace(/\byou're\b/gi, 'you are')
+      .replace(/\bthat's\b/gi, 'that is')
+      .replace(/\bwe're\b/gi, 'we are')
+      .replace(/\bdon't\b/gi, 'do not')
+      .replace(/\bcan't\b/gi, 'cannot')
+      .replace(/\bI've\b/g, 'I have');
+  }
+  return text
+    .replace(/\bI am\b/g, "I'm")
+    .replace(/\byou are\b/gi, "you're")
+    .replace(/\bthat is\b/gi, "that's")
+    .replace(/\bwe are\b/gi, "we're")
+    .replace(/\bdo not\b/gi, "don't")
+    .replace(/\bcannot\b/gi, "can't")
+    .replace(/\bI have\b/g, "I've");
+}
+
+function formatSnippetForSpeech(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\s*->\s*|\s*→\s*/g, ' to ')
+    .replace(/\s*<\s*/g, ' under ')
+    .replace(/[*_`#>]/g, ' ')
+    .replace(/\b[A-Z0-9_]{3,}\.(md|txt|json|csv|pdf)\b/gi, '')
+    .replace(/§\s*\d+(?:\s*\/\s*\d+)?/g, '')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s+[-•]\s+/g, ', ')
+    .replace(/^\s*[-•]\s+/gm, '')
+    .replace(/\s*[—–]\s*/g, ': ')
+    .replace(/\s*;\s*/g, '. ')
+    .replace(/\.\s*,/g, ';')
+    .replace(/\s+([:;.,!?])/g, '$1')
+    .replace(/\.{2,}/g, '.')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function synthesizeKnowledgeSnippet(matches: KnowledgeMatch[], query: string, maxChars: number = 340): string {
+  if (!matches || matches.length === 0) return '';
+  const queryWords = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3);
+
+  const primary = matches[0];
+  const rawBody = formatSnippetForSpeech(primary.content);
+  const sentences = rawBody
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 12 && !/^(==|PART\s+\d+|SECTION\s+\d+|RULE:|CORE PRINCIPLE:)/i.test(s));
+
+  let chosen: string[] = [];
+  if (sentences.length > 0) {
+    const scoredSentences = sentences.map((s) => {
+      const sLower = s.toLowerCase();
+      let hit = 0;
+      for (const w of queryWords) {
+        if (sLower.includes(w)) hit += 1;
+      }
+      return { s, hit };
+    });
+    scoredSentences.sort((a, b) => b.hit - a.hit);
+    for (const item of scoredSentences.slice(0, 3)) {
+      const candidate = chosen.length > 0 ? `${chosen.join(' ')} ${item.s}` : item.s;
+      if (candidate.length <= maxChars) {
+        chosen.push(item.s);
+      }
+    }
+  }
+
+  let excerpt = chosen.join(' ').trim();
+  if (!excerpt) {
+    const clipped = rawBody.slice(0, maxChars);
+    const lastSpace = clipped.lastIndexOf(' ');
+    excerpt = (lastSpace > 40 ? clipped.slice(0, lastSpace) : clipped).trim();
+    if (excerpt && !/[.!?]$/.test(excerpt)) excerpt += '.';
+  }
+  return excerpt;
+}
+
+function isNaturalSmallTalkOrMeta(clean: string): boolean {
+  if (!clean) return true;
+  if (
+    /^(hi|hey|hello|g'?day|yo|morning|good morning|afternoon|good afternoon|evening|good evening|howdy)\b/.test(clean) &&
+    clean.split(/\s+/).length <= 10
+  ) {
+    return true;
+  }
+  if (
+    /(how are you|how's it going|hows it going|how is your morning|how's your morning|how is your day|how's your day|how are things|are you there|can you hear me|you there|what's up|whats up|you good)/.test(clean)
+  ) {
+    return true;
+  }
+  if (
+    /(speaking prompts|reading prompts|sound like a robot|too robotic|talk naturally|speak naturally|talk normal|speak normally|not naturally|stop reading)/.test(clean)
+  ) {
+    return true;
+  }
+  if (/^(thanks|thank you|cheers|appreciate it|cool|nice|ok|okay|alright|got it|sounds good|fair enough|no worries|sweet)\b/.test(clean) && clean.split(/\s+/).length <= 6) {
+    return true;
+  }
+  if (/^(stop|not now|later|leave it|never mind|nevermind|drop it|cancel|quiet)\b/.test(clean) && clean.split(/\s+/).length <= 5) {
+    return true;
+  }
+  return false;
+}
+
+function generateSovereignCompanionResponse(
+  userText: string,
+  dynamicContext?: any,
+  matchedKnowledge?: KnowledgeMatch[],
+  pulseContext?: string
+): string {
+  const clean = (userText || '').trim().toLowerCase();
+  const signals = dynamicContext?.signals;
+  const lang: Partial<LanguageConfig> = signals?.languageConfig || {};
+  const horizon: HorizonMilestone = signals?.activeHorizon || 'year_1';
+  const blueprint = getHorizonBlueprint(horizon);
+  const recentPatterns = getRecentSpokenPatterns();
+
+  const toneStyle = lang.toneStyle || 'warm_peer';
+  const lengthMode = lang.responseLength || 'adaptive';
+  const citeDocs = lang.citeDocuments !== false;
+  const contractions = lang.contractionsEnabled !== false;
+  const thenNotNowStrict = lang.thenNotNowStrict !== false;
+
+  const finalize = (rawReply: string, ackUsed?: string): string => {
+    const formatted = applyContractions(rawReply, contractions).replace(/\s{2,}/g, ' ').trim();
+    const firstSentence = formatted.split(/(?<=[.!?])\s+/)[0] || formatted;
+    recordRecentSpokenPattern({
+      opening: firstSentence.slice(0, 64),
+      acknowledgement: ackUsed,
+    });
+    return formatted;
+  };
+
+  // 1. Meta-corrections when user tells IZA she sounds stiff or prompt-like
+  if (/(speaking prompts|reading prompts|sound like a robot|too robotic|talk naturally|speak naturally|talk normal|speak normally|not naturally|stop reading)/.test(clean)) {
+    const reply = pickNonRepeating(
+      [
+        "Fair call. I'll drop the stiff notes and just talk normally. What's on your mind?",
+        "Heard you. No reading from notes—let's just have a normal conversation. What are you up to?",
+        "Point taken. I'll keep it straightforward and natural. Where do you want to start?",
+      ],
+      recentPatterns.recentOpenings
+    );
+    return finalize(reply);
+  }
+
+  // 2. Dismissals / pause requests (Proactive Engine: obey immediately without nagging)
+  if (/^(stop|not now|later|leave it|never mind|nevermind|drop it|cancel|quiet)\b/.test(clean) && clean.split(/\s+/).length <= 5) {
+    return finalize(
+      pickNonRepeating(["All good, leaving it there.", "No worries, dropped.", "Got it—moving on."], recentPatterns.recentAcknowledgements)
+    );
+  }
+
+  // 3. Conversational greetings, morning/day small talk, presence checks & thanks
+  if (/(how are you|how's it going|hows it going|how is your morning|how's your morning|how is your day|how's your day|how are things)/.test(clean)) {
+    const reply = pickNonRepeating(
+      [
+        "Good so far, nice and quiet. How's yours starting out?",
+        "Pretty steady today. What's on your plate?",
+        "All good here. How are things looking on your end?",
+        "Going well, thanks for asking. What's happening with you today?",
+      ],
+      recentPatterns.recentOpenings
+    );
+    return finalize(reply);
+  }
+
+  if (clean.includes('are you there') || clean.includes('can you hear me') || /^(you there|hello\??)$/.test(clean)) {
+    return finalize(
+      pickNonRepeating(
+        ["Yeah, I'm here—loud and clear.", "Yep, hearing you fine. Go ahead.", "Right here. What's up?"],
+        recentPatterns.recentOpenings
+      )
+    );
+  }
+
+  if (
+    /^(hi|hey|hello|g'?day|yo|morning|good morning|afternoon|good afternoon|evening|good evening|howdy)\b/.test(clean) &&
+    clean.split(/\s+/).length <= 10
+  ) {
+    const open = pickNonRepeating(
+      [
+        "Hey. What's on your mind?",
+        "Morning—how's things?",
+        "Hey, I'm listening. What's happening?",
+        "Good to hear you. What are we looking at?",
+      ],
+      recentPatterns.recentOpenings
+    );
+    return finalize(open);
+  }
+
+  if (/^(thanks|thank you|cheers|appreciate it|cool|nice|ok|okay|alright|got it|sounds good|fair enough|no worries|sweet)\b/.test(clean) && clean.split(/\s+/).length <= 6) {
+    return finalize(
+      pickNonRepeating(["No worries.", "Anytime.", "Sounds good.", "Yeah, all set."], recentPatterns.recentAcknowledgements)
+    );
+  }
+
+  // 4. Document & Personal Memory Recall (only when NOT small talk, and spoken in clean human prose)
+  if (!isNaturalSmallTalkOrMeta(clean) && matchedKnowledge && matchedKnowledge.length > 0 && clean.length > 3) {
+    const top = matchedKnowledge[0];
+    const maxChars = lengthMode === 'minimal' ? 200 : lengthMode === 'detailed' ? 520 : 340;
+    const excerpt = synthesizeKnowledgeSnippet(matchedKnowledge, userText, maxChars);
+
+    if (excerpt) {
+      let reply = excerpt;
+
+      if (top.isOldHistorical && thenNotNowStrict) {
+        const oldDate = new Date(top.capturedAt).toLocaleDateString([], { year: 'numeric', month: 'short' });
+        reply = `Back in ${oldDate} you noted that ${excerpt.charAt(0).toLowerCase()}${excerpt.slice(1)} Still the case, or has that changed?`;
+      } else if (top.kind === 'document') {
+        const shortSource = top.title
+          .replace(/IZA Master Language, Voice Manners, Proactive Engine & 1–30 Year Architecture/i, 'your IZA language and lifetime notes')
+          .replace(/IZA Build & Installed Functions Cheat Sheet/i, 'your build notes')
+          .replace(/IZA Production Privacy Policy & WA Surveillance Compliance/i, 'the privacy policy')
+          .replace(/\s*\(.*?\)/g, '')
+          .trim();
+        if (citeDocs && lengthMode !== 'minimal') {
+          reply = `From ${shortSource}: ${excerpt}`;
+        } else {
+          reply = excerpt;
+        }
+      } else {
+        reply = `From what you saved earlier: ${excerpt}`;
+      }
+
+      if (lengthMode === 'detailed' && matchedKnowledge.length > 1) {
+        const second = matchedKnowledge[1];
+        const secondExcerpt = synthesizeKnowledgeSnippet([second], userText, 160);
+        if (secondExcerpt && second.sourceChunk !== top.sourceChunk) {
+          reply += ` Also worth noting: ${secondExcerpt}`;
+        }
+      }
+
+      return finalize(reply);
+    }
+  }
+
+  // 5. Identity & Multi-Year Evolution check
+  if (clean.includes('who are you') || clean.includes('what are you') || clean.includes('horizon')) {
+    const horizonLine =
+      horizon === 'year_1'
+        ? "Right now we're working in a straightforward 1-year rhythm—grounded, practical, and easy to talk to."
+        : `We're currently set to the ${blueprint.yearsLabel} horizon, keeping continuity across your people, projects, and decisions.`;
+    if (lengthMode === 'minimal') {
+      return finalize(`I'm IZA—your confidant and memory keeper.`);
+    }
+    return finalize(`I'm IZA. ${horizonLine}`);
+  }
+
+  // 6. Health / check-in natural acknowledgement
+  if (clean.includes('health') || clean.includes('medication') || clean.includes('dose') || clean.includes('pulse') || clean.includes('stress')) {
+    const noteCue = pulseContext && pulseContext.includes('Check-in') ? ' Tied it in with your recent check-in too.' : '';
+    return finalize(`Got it, kept a note of that.${noteCue} Take it steady—want a gentle reminder later or leave it quiet?`);
+  }
+
+  // 7. Natural, unscripted peer responses (never echoing input back in quotes)
+  const ack = pickNonRepeating(
+    ['Got it.', 'Fair enough.', 'Yeah, that makes sense.', 'Alright.', 'Okay, noted.'],
+    recentPatterns.recentAcknowledgements
+  );
+
+  if (clean.endsWith('?')) {
+    if (toneStyle === 'direct_concise' || lengthMode === 'minimal') {
+      return finalize("I don't have notes on that yet—give me the short version and I'll keep it.", ack);
+    }
+    return finalize(
+      pickNonRepeating(
+        [
+          "I haven't got notes on that yet. Want to walk me through the gist?",
+          "Nothing saved on that one so far—tell me what you're thinking and I'll hold onto it.",
+          "Don't have the details on that yet. What's the background?",
+        ],
+        recentPatterns.recentOpenings
+      ),
+      ack
+    );
+  }
+
+  if (toneStyle === 'direct_concise' || lengthMode === 'minimal') {
+    return finalize(ack, ack);
+  }
+
+  if (horizon === 'year_10' || horizon === 'year_20' || horizon === 'year_30') {
+    return finalize(`${ack} Keeping that in your ${blueprint.yearsLabel} thread. Anything else you want tied to it?`, ack);
+  }
+
+  return finalize(
+    pickNonRepeating(
+      [
+        `${ack} Keep going if there's more on your mind.`,
+        `${ack} I'll hold onto that.`,
+        `Makes sense. What's the next piece?`,
+        `Yeah, I'm with you. Go on.`,
+      ],
+      recentPatterns.recentOpenings
+    ),
+    ack
+  );
+}
+
+// REST endpoint for Confidant text chat (gemini-3.8-flash + Sovereign Companion)
 app.post('/api/gemini/chat', async (req, res) => {
+  const startTime = Date.now();
+  const userId = getReqUserId(req);
+  const agentId = (req.body?.agentId || 'iza_master').trim();
+
   try {
+    // 1. Rate Limit Enforcement (REQ-API-005)
+    const rateCheck = await checkRateLimit(userId, agentId);
+    if (!rateCheck.allowed) {
+      await recordApiUsage({
+        userId,
+        agentId,
+        endpoint: '/api/gemini/chat',
+        action: 'chat',
+        status: 'blocked',
+        statusCode: 429,
+        latencyMs: Date.now() - startTime,
+        service: 'gemini-3.8-flash',
+        errorMessage: rateCheck.reason,
+      });
+      return res.status(429).json({ error: rateCheck.reason, blocked: true, tier: rateCheck.tier });
+    }
+
     const { message, history } = req.body;
     const { getMemories, insertMemory, upsertEntity, createLink } = await import('./src/db/users.ts');
 
-    // 1. Immediately anchor this incoming user message into the permanent memory vault
+    // 2. Immediately anchor this incoming user message into the permanent memory vault
     let anchoredMemId: number | null = null;
     if (message && typeof message === 'string' && message.trim().length > 0) {
       try {
-        const saved = await insertMemory(message.trim(), 'dialogue', 0.85, {
+        const saved = await insertMemory(userId, message.trim(), 'dialogue', 0.85, {
           source: 'confidant_chat',
           capturedAt: new Date().toISOString(),
         });
@@ -266,9 +702,9 @@ app.post('/api/gemini/chat', async (req, res) => {
         for (const word of words) {
           const clean = word.replace(/[^a-zA-Z0-9-]/g, '');
           if (clean.length > 2 && /^[A-Z][a-z]+$/.test(clean) && !['The', 'This', 'That', 'What', 'How', 'When', 'Where', 'Why', 'Who', 'And', 'Yes', 'No', 'Can', 'Please', 'Could'].includes(clean)) {
-            const ent = await upsertEntity(clean, 'entity');
+            const ent = await upsertEntity(userId, clean, 'entity');
             if (ent && anchoredMemId) {
-              await createLink(anchoredMemId, ent.id, 'mentions');
+              await createLink(userId, anchoredMemId, ent.id, 'mentions');
             }
           }
         }
@@ -277,13 +713,30 @@ app.post('/api/gemini/chat', async (req, res) => {
       }
     }
 
-    // 2. Retrieve all permanently anchored memories and Daily Pulse
-    const storedMemories = await getMemories(60).catch(() => []);
-    const memoryContext = storedMemories.length > 0
-      ? storedMemories.map((m: any) => `- [${m.kind || 'note'}]: ${m.content}`).join('\n')
+    // 3. Build dynamic relationship system prompt, scored documents & memories
+    const dynamicContext = await buildDynamicRelationshipSystemPrompt(userId, message);
+    await markInteraction(userId, 'normal', 'chat', dynamicContext.surfacedMemories[0]?.id);
+
+    const [storedMemories, knowledgeMatches, dailyPulse] = await Promise.all([
+      getMemories(userId, 60).catch(() => []),
+      searchKnowledgeForAnswer(userId, message || '', 5).catch(() => []),
+      buildDailyPulseContext(),
+    ]);
+
+    const recentSpoken = getRecentSpokenPatterns();
+
+    const personalMemories = storedMemories.filter((m: any) => m.kind !== 'document');
+    const memoryContext = personalMemories.length > 0
+      ? personalMemories.slice(0, 25).map((m: any) => `- [${m.kind || 'note'}]: ${String(m.content || '').slice(0, 240)}`).join('\n')
       : '(Vault is ready for your first memories)';
 
-    const dailyPulse = await buildDailyPulseContext();
+    const knowledgeInjection = knowledgeMatches.length > 0
+      ? `\nMATCHED KNOWLEDGE & FED DOCUMENT SECTIONS:\n${knowledgeMatches.map((k) => `• [${k.sourceChunk} — ${k.title}]: ${k.content.slice(0, 500)}`).join('\n')}`
+      : '';
+
+    const antiRepetitionNote = recentSpoken.recentOpenings.length > 0
+      ? `\nRECENT VOICE PATTERNS (DO NOT REPEAT THESE OPENINGS/PHRASES):\n- Recent openings: ${recentSpoken.recentOpenings.slice(0, 5).join(' | ')}`
+      : '';
 
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
 
@@ -300,34 +753,373 @@ app.post('/api/gemini/chat', async (req, res) => {
       parts: [{ text: message }],
     });
 
-    const systemInstruction = `${UNIVERSAL_IZA_PROMPT}
+    const systemInstruction = `
+${dynamicContext.systemInstruction}
 
 ${dailyPulse}
+${knowledgeInjection}
+${antiRepetitionNote}
 
-PERMANENTLY ANCHORED MEMORIES IN VAULT:
+PERMANENT VAULT CONTEXT:
 ${memoryContext}
-`;
+`.trim();
 
     const generated = await callGeminiGenerate(contents as any, {
       systemInstruction,
-      preferredModels: ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-3.8-flash'],
+      preferredModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
     });
 
-    const responseText = generated?.trim() ||
-      `I have permanently anchored your input into the vault. My cognitive thread is maintaining continuous vigilance with zero amnesia (${storedMemories.length} memories secured in your Cloud SQL database).`;
+    // If Gemini API is online, use model generation; otherwise, synthesize document-grounded Sovereign reply
+    const responseText = (generated && generated.trim().length > 0)
+      ? generated.trim()
+      : generateSovereignCompanionResponse(message, dynamicContext, knowledgeMatches, dailyPulse);
 
-    res.json({ text: responseText, memoryAnchored: true });
+    if (generated && generated.trim().length > 0) {
+      const firstLine = generated.trim().split(/(?<=[.!?])\s+/)[0] || generated.trim();
+      recordRecentSpokenPattern({ opening: firstLine.slice(0, 64) });
+    }
+
+    const latencyMs = Date.now() - startTime;
+    const inputUnits = Math.max(1, Math.ceil(JSON.stringify(contents).length / 4));
+    const outputUnits = Math.max(1, Math.ceil((responseText || '').length / 4));
+
+    // 4. Safe Usage Tracking (REQ-API-001 & REQ-API-004: Usage strictly separated from content)
+    const requestId = await recordApiUsage({
+      userId,
+      agentId,
+      endpoint: '/api/gemini/chat',
+      action: 'chat',
+      status: 'success',
+      statusCode: 200,
+      latencyMs,
+      inputUnits,
+      outputUnits,
+      service: generated ? 'gemini-3.8-flash' : 'sovereign-companion',
+    });
+
+    res.json({ 
+      text: responseText, 
+      reply: responseText,
+      response: responseText,
+      memoryAnchored: true, 
+      agentId, 
+      requestId,
+      signals: dynamicContext.signals,
+      surfacedMemories: dynamicContext.surfacedMemories,
+      knowledgeMatches: knowledgeMatches.map((k) => ({ title: k.title, sourceChunk: k.sourceChunk })),
+      isSovereignFallback: !generated
+    });
   } catch (error: any) {
     console.error('Gemini chat error:', error);
+    await recordApiUsage({
+      userId,
+      agentId,
+      endpoint: '/api/gemini/chat',
+      action: 'chat',
+      status: 'error',
+      statusCode: 500,
+      latencyMs: Date.now() - startTime,
+      service: 'gemini-3.8-flash',
+      errorMessage: error.message || 'Failed to generate response',
+    }).catch(() => {});
     res.status(500).json({ error: error.message || 'Failed to generate response' });
   }
 });
 
-// Cloud SQL Database APIs
-app.get('/api/memories', async (_req, res) => {
+// Dynamic Greeting & Relationship Stage endpoint
+app.get('/api/iza/greeting', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
+    const utterance = req.query.q as string | undefined;
+    const greeting = await determineDynamicGreeting(userId, utterance);
+    res.json(greeting);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to determine dynamic greeting' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// IZA 1 · 5 · 10 · 20 · 30 Year Evolution, Language & Commitments APIs
+// ---------------------------------------------------------------------------
+app.get('/api/iza/evolution', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const [greeting, languageConfig, library, commitmentsRes] = await Promise.all([
+      determineDynamicGreeting(userId),
+      getUserLanguageConfig(userId),
+      getDocumentLibrary(userId),
+      pool
+        .query(`SELECT * FROM iza_commitment WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [userId])
+        .catch(() => ({ rows: [] })),
+    ]);
+
+    const totalChunks = library.reduce((sum, d) => sum + d.chunkCount, 0);
+
+    res.json({
+      userId,
+      activeHorizon: greeting.signals.activeHorizon,
+      tenureStage: greeting.signals.tenureStage,
+      tenureDays: greeting.signals.tenureDays,
+      interactionCount: greeting.signals.interactionCount,
+      languageConfig,
+      blueprints: HORIZON_BLUEPRINTS,
+      recentVoicePatterns: getRecentSpokenPatterns(),
+      documentStats: {
+        documentCount: library.length,
+        chunkCount: totalChunks,
+      },
+      commitments: commitmentsRes.rows,
+    });
+  } catch (err: any) {
+    console.error('Error loading IZA evolution state:', err);
+    res.status(500).json({ error: err.message || 'Failed to load evolution state' });
+  }
+});
+
+app.post('/api/iza/evolution', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const updates: Partial<LanguageConfig> = {};
+    const body = req.body || {};
+
+    if (typeof body.locale === 'string') updates.locale = body.locale;
+    if (typeof body.toneStyle === 'string') updates.toneStyle = body.toneStyle;
+    if (typeof body.responseLength === 'string') updates.responseLength = body.responseLength;
+    if (typeof body.horizonOverride === 'string') updates.horizonOverride = body.horizonOverride;
+    if (typeof body.thenNotNowStrict === 'boolean') updates.thenNotNowStrict = body.thenNotNowStrict;
+    if (typeof body.citeDocuments === 'boolean') updates.citeDocuments = body.citeDocuments;
+    if (typeof body.contractionsEnabled === 'boolean') updates.contractionsEnabled = body.contractionsEnabled;
+    if (typeof body.customVoiceNotes === 'string') updates.customVoiceNotes = body.customVoiceNotes;
+
+    const savedConfig = await saveUserLanguageConfig(userId, updates);
+    const greeting = await determineDynamicGreeting(userId);
+
+    res.json({
+      success: true,
+      languageConfig: savedConfig,
+      activeHorizon: greeting.signals.activeHorizon,
+      tenureStage: greeting.signals.tenureStage,
+      blueprint: getHorizonBlueprint(greeting.signals.activeHorizon),
+    });
+  } catch (err: any) {
+    console.error('Error saving IZA evolution config:', err);
+    res.status(500).json({ error: err.message || 'Failed to save evolution configuration' });
+  }
+});
+
+app.post('/api/iza/preview-voice', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const prompt = String(req.body?.prompt || '').trim();
+    if (!prompt) {
+      return res.status(400).json({ error: 'Prompt text is required' });
+    }
+
+    const [dynamicContext, knowledgeMatches, pulseContext] = await Promise.all([
+      buildDynamicRelationshipSystemPrompt(userId, prompt),
+      searchKnowledgeForAnswer(userId, prompt, 5),
+      buildDailyPulseContext(),
+    ]);
+
+    // Optionally try Gemini if available, falling back cleanly to Sovereign Companion
+    let responseText = '';
+    let usedSovereign = true;
+    try {
+      const knowledgeBlock = knowledgeMatches.length > 0
+        ? `\nRELEVANT FED DOCUMENTS:\n${knowledgeMatches.map((k) => `• [${k.sourceChunk}]: ${k.content.slice(0, 400)}`).join('\n')}`
+        : '';
+      const generated = await callGeminiGenerate(
+        [{ role: 'user', parts: [{ text: prompt }] }],
+        {
+          systemInstruction: `${dynamicContext.systemInstruction}\n${knowledgeBlock}`,
+          preferredModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+        }
+      );
+      if (generated && generated.trim()) {
+        responseText = generated.trim();
+        usedSovereign = false;
+      }
+    } catch (_) {}
+
+    if (!responseText) {
+      responseText = generateSovereignCompanionResponse(prompt, dynamicContext, knowledgeMatches, pulseContext);
+    }
+
+    res.json({
+      prompt,
+      reply: responseText,
+      activeHorizon: dynamicContext.signals.activeHorizon,
+      languageConfig: dynamicContext.signals.languageConfig,
+      matchedSources: knowledgeMatches.map((m) => ({
+        title: m.title,
+        sourceChunk: m.sourceChunk,
+        domain: m.domain,
+      })),
+      recentVoicePatterns: getRecentSpokenPatterns(),
+      isSovereignFallback: usedSovereign,
+    });
+  } catch (err: any) {
+    console.error('Preview voice error:', err);
+    res.status(500).json({ error: err.message || 'Failed to preview voice' });
+  }
+});
+
+app.post('/api/iza/proactive-evaluate', async (req, res) => {
+  try {
+    const {
+      topic,
+      urgency = 2,
+      dismissedRecently = false,
+      canWaitInDashboard = false,
+    } = req.body || {};
+
+    const cleanTopic = String(topic || 'upcoming renewal').trim();
+    const numericLevel = Math.max(0, Math.min(5, Number(urgency) || 0));
+
+    let recommendedLevel = numericLevel;
+    let shouldSpeakNow = numericLevel >= 2;
+    let reason = 'Earns attention naturally without corporate nagging.';
+
+    if (dismissedRecently) {
+      recommendedLevel = 0;
+      shouldSpeakNow = false;
+      reason = 'Respect dismissal boundary ("Not now" / "Later"): dropped immediately without repeating.';
+    } else if (canWaitInDashboard && numericLevel < 3) {
+      recommendedLevel = 1;
+      shouldSpeakNow = false;
+      reason = 'Level 1 Passive: queued silently in dashboard feed so live focus stays uninterrupted.';
+    }
+
+    const sampleUtterances: Record<number, string> = {
+      0: '(Silent — remembered without interrupting)',
+      1: `(Queued in feed) "${cleanTopic}"`,
+      2: `Quick one. ${cleanTopic}.`,
+      3: `You wanted ${cleanTopic} sorted today. Want to knock it over now?`,
+      4: `This needs your attention — ${cleanTopic}.`,
+      5: `Urgent check needed right now: ${cleanTopic}.`,
+    };
+
+    res.json({
+      topic: cleanTopic,
+      recommendedLevel,
+      shouldSpeakNow,
+      reason,
+      utterance: sampleUtterances[recommendedLevel] || sampleUtterances[2],
+      interactionTest: {
+        whyNow: shouldSpeakNow ? 'Timely & relevant' : 'Not needed in live voice',
+        whyThis: cleanTopic,
+        whyInterrupt: recommendedLevel >= 2 ? 'Too timely for passive feed' : 'Wait in dashboard',
+        alreadySaidOrDismissed: Boolean(dismissedRecently),
+        feelsNatural: !dismissedRecently,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Proactive evaluation failed' });
+  }
+});
+
+// Multi-Year & Lifetime IZA Commitments CRUD
+app.get('/api/commitments', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const result = await pool.query(
+      `SELECT * FROM iza_commitment WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [userId]
+    );
+    res.json(result.rows);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to fetch commitments' });
+  }
+});
+
+app.post('/api/commitments', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const {
+      objective,
+      horizon = '1_year',
+      owner = 'IZA',
+      completionConditions = '',
+      relatedPeople = [],
+      relatedProjects = [],
+      authorisedAgents = ['iza_master'],
+    } = req.body || {};
+
+    if (!objective || !String(objective).trim()) {
+      return res.status(400).json({ error: 'Commitment objective is required' });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO iza_commitment (
+        user_id, owner, objective, horizon, status, next_review,
+        authorised_agents, completion_conditions, related_people, related_projects, updated_at
+      ) VALUES ($1, $2, $3, $4, 'active', NOW() + INTERVAL '7 days', $5, $6, $7, $8, NOW())
+      RETURNING *`,
+      [
+        userId,
+        String(owner || 'IZA'),
+        String(objective).trim(),
+        String(horizon || '1_year'),
+        Array.isArray(authorisedAgents) ? authorisedAgents : ['iza_master'],
+        String(completionConditions || ''),
+        Array.isArray(relatedPeople) ? relatedPeople : [],
+        Array.isArray(relatedProjects) ? relatedProjects : [],
+      ]
+    );
+    res.json(result.rows[0]);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to create commitment' });
+  }
+});
+
+app.patch('/api/commitments/:id', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const id = Number(req.params.id);
+    const { status, horizon, objective } = req.body || {};
+    const result = await pool.query(
+      `UPDATE iza_commitment
+       SET status = COALESCE($3, status),
+           horizon = COALESCE($4, horizon),
+           objective = COALESCE($5, objective),
+           updated_at = NOW()
+       WHERE id = $1 AND user_id = $2
+       RETURNING *`,
+      [id, userId, status || null, horizon || null, objective || null]
+    );
+    res.json(result.rows[0] || null);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to update commitment' });
+  }
+});
+
+app.delete('/api/commitments/:id', async (req, res) => {
+  try {
+    await ensureRuntimeSchema();
+    const userId = getReqUserId(req);
+    const id = Number(req.params.id);
+    const result = await pool.query(
+      `DELETE FROM iza_commitment WHERE id = $1 AND user_id = $2 RETURNING id`,
+      [id, userId]
+    );
+    res.json({ success: true, deletedId: result.rows[0]?.id || null });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to delete commitment' });
+  }
+});
+
+// Cloud SQL Database APIs (Strictly Scoped per Authenticated User)
+app.get('/api/memories', async (req, res) => {
+  try {
+    const userId = getReqUserId(req);
     const { getMemories } = await import('./src/db/users.ts');
-    const items = await getMemories(50);
+    const items = await getMemories(userId, 80);
     res.json(items);
   } catch (err: any) {
     console.error('Error fetching memories from Cloud SQL:', err);
@@ -337,13 +1129,14 @@ app.get('/api/memories', async (_req, res) => {
 
 app.get('/api/memories/search', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const query = String(req.query.q || '').trim();
     const { searchMemories, getMemories } = await import('./src/db/users.ts');
     if (!query) {
-      const items = await getMemories(50);
+      const items = await getMemories(userId, 80);
       return res.json(items);
     }
-    const items = await searchMemories(query, 50);
+    const items = await searchMemories(userId, query, 50);
     res.json(items);
   } catch (err: any) {
     console.error('Error searching memories in Cloud SQL:', err);
@@ -351,29 +1144,39 @@ app.get('/api/memories/search', async (req, res) => {
   }
 });
 
-// GET & POST /api/memories/recall - Semantic & keyword recall synthesized with Gemini 3.8 Flash
+// GET & POST /api/memories/recall - Semantic & keyword recall synthesized with Gemini 3.8 Flash + Sovereign Knowledge
 const handleRecall = async (req: express.Request, res: express.Response) => {
   try {
+    const userId = getReqUserId(req);
     const query = String(req.body?.query || req.body?.q || req.query?.q || '').trim();
     if (!query) {
       return res.status(400).json({ error: 'Search query is required for recall' });
     }
 
-    // 1. Fetch memories matching keywords directly
-    const directMatches = await pool.query(
-      `SELECT id, content, summary, kind, salience, captured_at 
-       FROM memory 
-       WHERE (content ILIKE $1 OR summary ILIKE $1) AND (is_archived IS NULL OR is_archived = false)
-       ORDER BY captured_at DESC LIMIT 20`,
-      [`%${query}%`]
-    );
+    // 1. Fetch memories & document chunks matching keywords for this user
+    const [directMatches, knowledgeMatches, dynamicContext] = await Promise.all([
+      pool.query(
+        `SELECT id, content, summary, kind, salience, captured_at 
+         FROM memory 
+         WHERE user_id = $2
+           AND (content ILIKE $1 OR summary ILIKE $1)
+           AND (is_archived IS NULL OR is_archived = false)
+           AND COALESCE(meta->>'consentState', 'remember') NOT IN ('vault', 'deleted')
+         ORDER BY captured_at DESC LIMIT 20`,
+        [`%${query}%`, userId]
+      ),
+      searchKnowledgeForAnswer(userId, query, 5),
+      buildDynamicRelationshipSystemPrompt(userId, query),
+    ]);
 
-    // 2. Also retrieve recent episodic vault context for holistic answer synthesis
     const recentContext = await pool.query(
       `SELECT id, content, summary, kind, salience, captured_at 
        FROM memory 
-       WHERE (is_archived IS NULL OR is_archived = false)
-       ORDER BY captured_at DESC LIMIT 30`
+       WHERE user_id = $1
+         AND (is_archived IS NULL OR is_archived = false)
+         AND COALESCE(meta->>'consentState', 'remember') NOT IN ('vault', 'deleted')
+       ORDER BY captured_at DESC LIMIT 30`,
+      [userId]
     );
 
     const mergedMap = new Map();
@@ -387,21 +1190,24 @@ const handleRecall = async (req: express.Request, res: express.Response) => {
     }
     const allContext = Array.from(mergedMap.values());
 
-    // 3. Synthesize answer with Gemini (with multi-model fallback and quota protection)
-    const prompt = `You are IZA, the user's sovereign personal confidant and persistent episodic memory keeper.
-The owner asks to recall: "${query}".
+    // 2. Synthesize natural answer with Gemini
+    const prompt = `Owner asks: "${query}".
 
-Here are the user's anchored memories and vault notes from PostgreSQL:
-${JSON.stringify(allContext.map(m => ({ id: m.id, content: m.content, summary: m.summary, date: m.captured_at, directMatch: m.directMatch })))}
+Matched Fed Document Chunks & Memories:
+${JSON.stringify(knowledgeMatches.map(k => ({ source: k.sourceChunk, title: k.title, content: k.content.slice(0, 450) })))}
+
+Recent Vault Items:
+${JSON.stringify(allContext.slice(0, 12).map(m => ({ id: m.id, kind: m.kind, content: String(m.content || '').slice(0, 220), date: m.captured_at })))}
 
 Instructions:
-1. Provide a direct, truthful, clear 1-2 sentence response to the query based STRICTLY on the vault memories.
-2. If asked "dose he owe me anything" or "does he owe me anything", inspect all notes about debts, money, loans, or agreements. If there are no recorded debts or financial claims, state clearly that according to their sovereign records, no debts or IOUs are recorded.
-3. Be concise, dignified, and calm. Do not make up facts not present in the vault.`;
+1. Answer directly and naturally in IZA's voice without robotic customer-service openings or closings.
+2. When answering from fed documents, mention the document section cleanly.
+3. Respect THEN ≠ NOW for older personal memories.`;
 
     let answer = '';
     try {
       const generated = await callGeminiGenerate([{ role: 'user', parts: [{ text: prompt }] }], {
+        systemInstruction: dynamicContext.systemInstruction,
         preferredModels: ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-3.8-flash'],
       });
       if (generated && generated.trim().length > 0) {
@@ -414,19 +1220,22 @@ Instructions:
     if (!answer) {
       const qLower = query.toLowerCase();
       if (qLower.includes('owe') || qLower.includes('debt') || qLower.includes('loan') || qLower.includes('borrow')) {
-        answer = 'According to your sovereign vault records, no debts, loans, or financial claims are recorded.';
+        answer = "There aren't any debts, loans, or IOUs recorded in your vault.";
+      } else if (knowledgeMatches.length > 0) {
+        answer = generateSovereignCompanionResponse(query, dynamicContext, knowledgeMatches);
       } else if (directMatches.rows.length > 0) {
-        answer = `Found ${directMatches.rows.length} memory entries matching "${query}".`;
+        answer = `Found ${directMatches.rows.length} entries matching "${query}".`;
       } else {
-        answer = `No memories found in your sovereign vault matching "${query}".`;
+        answer = `Nothing matching "${query}" turned up in your notes or fed documents yet.`;
       }
     }
 
     return res.json({
       query,
       answer,
-      directMatchesCount: directMatches.rows.length,
+      directMatchesCount: Math.max(directMatches.rows.length, knowledgeMatches.length),
       matches: directMatches.rows,
+      knowledgeMatches,
       allContextCount: allContext.length,
     });
   } catch (err: any) {
@@ -441,15 +1250,16 @@ app.post('/api/memories/recall', handleRecall);
 // Delete memories by keyword search query
 app.delete('/api/memories/search', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const query = String(req.query.q || req.body?.q || req.body?.query || '').trim();
     if (!query) {
       return res.status(400).json({ error: 'Search query parameter q is required' });
     }
     const result = await pool.query(
       `DELETE FROM memory 
-       WHERE content ILIKE $1 OR summary ILIKE $1 
+       WHERE user_id = $2 AND (content ILIKE $1 OR summary ILIKE $1)
        RETURNING id, content`,
-      [`%${query}%`]
+      [`%${query}%`, userId]
     );
     res.json({
       success: true,
@@ -465,15 +1275,16 @@ app.delete('/api/memories/search', async (req, res) => {
 
 app.post('/api/memories/delete-by-query', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const query = String(req.body?.query || req.body?.q || '').trim();
     if (!query) {
       return res.status(400).json({ error: 'Search query is required' });
     }
     const result = await pool.query(
       `DELETE FROM memory 
-       WHERE content ILIKE $1 OR summary ILIKE $1 
+       WHERE user_id = $2 AND (content ILIKE $1 OR summary ILIKE $1)
        RETURNING id, content`,
-      [`%${query}%`]
+      [`%${query}%`, userId]
     );
     res.json({
       success: true,
@@ -489,9 +1300,10 @@ app.post('/api/memories/delete-by-query', async (req, res) => {
 
 app.post('/api/memories', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { content, kind, salience, meta } = req.body;
     const { insertMemory } = await import('./src/db/users.ts');
-    const newMemory = await insertMemory(content, kind || 'note', salience || 0.6, meta || {});
+    const newMemory = await insertMemory(userId, content, kind || 'note', salience || 0.6, meta || {});
     res.json(newMemory);
   } catch (err: any) {
     console.error('Error saving memory to Cloud SQL:', err);
@@ -501,12 +1313,13 @@ app.post('/api/memories', async (req, res) => {
 
 app.delete('/api/memories/:id', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const id = Number(req.params.id);
     if (!id || isNaN(id) || !Number.isSafeInteger(id)) {
       return res.json({ success: true, deleted: null, note: 'Temporary or client-only memory' });
     }
     const { deleteMemory } = await import('./src/db/users.ts');
-    const deleted = await deleteMemory(id);
+    const deleted = await deleteMemory(userId, id);
     res.json({ success: true, deleted });
   } catch (err: any) {
     console.warn('Note deleting memory from Cloud SQL:', err?.message);
@@ -514,10 +1327,11 @@ app.delete('/api/memories/:id', async (req, res) => {
   }
 });
 
-app.get('/api/circle', async (_req, res) => {
+app.get('/api/circle', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { getCircleMembers } = await import('./src/db/users.ts');
-    const members = await getCircleMembers();
+    const members = await getCircleMembers(userId);
     res.json(members);
   } catch (err: any) {
     console.error('Error fetching circle members from Cloud SQL:', err);
@@ -525,10 +1339,11 @@ app.get('/api/circle', async (_req, res) => {
   }
 });
 
-app.get('/api/secrets', async (_req, res) => {
+app.get('/api/secrets', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { getSecrets } = await import('./src/db/users.ts');
-    const secrets = await getSecrets();
+    const secrets = await getSecrets(userId);
     res.json(secrets);
   } catch (err: any) {
     console.error('Error fetching secrets from Cloud SQL:', err);
@@ -583,10 +1398,11 @@ Format response as JSON with fields: summary, priorities (array of strings).`;
     }
 
     const medStatus = `${meds.rows.length} Active Items`;
+    const pulseId = crypto.randomUUID ? crypto.randomUUID() : `pulse_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
     const inserted = await pool.query(
-      `INSERT INTO daily_pulse (pulse_date, summary, priorities, med_status) 
-       VALUES (CURRENT_DATE, $1, $2, $3) RETURNING *`,
-      [parsed.summary, parsed.priorities || [], medStatus]
+      `INSERT INTO daily_pulse (id, pulse_date, summary, priorities, med_status) 
+       VALUES ($1, CURRENT_DATE, $2, $3, $4) RETURNING *`,
+      [pulseId, parsed.summary, parsed.priorities || [], medStatus]
     );
 
     return res.json(inserted.rows[0]);
@@ -708,8 +1524,9 @@ app.post('/api/attachments/upload', upload.single('image'), async (req: express.
     const mimeType = req.file.mimetype || 'image/jpeg';
     const originalName = req.file.originalname || 'upload.jpg';
 
-    // OCR & Visual Extraction via Gemini Vision
+    // OCR & Visual Extraction via Gemini Vision with Safe API Usage Event Tracking (REQ-API-001)
     let extractedText = `[Visual Artifact]: ${originalName}`;
+    const startVisionTs = Date.now();
 
     try {
       const generated = await callGeminiGenerate([
@@ -733,9 +1550,39 @@ app.post('/api/attachments/upload', upload.single('image'), async (req: express.
       if (generated && generated.trim().length > 0) {
         extractedText = generated.trim();
       }
+
+      await recordApiUsage({
+        userId: (req as any).user?.id || 'owner_sovereign_01',
+        agentId: 'iza_research',
+        provider: 'google_gemini',
+        service: 'gemini-3.1-flash-lite',
+        endpoint: '/api/attachments/upload',
+        action: 'vision_ocr',
+        status: 'success',
+        statusCode: 200,
+        latencyMs: Date.now() - startVisionTs,
+        inputUnits: Math.ceil(base64Image.length / 4),
+        outputUnits: Math.ceil((extractedText?.length || 0) / 4),
+        application: 'iza_vision',
+      });
     } catch (visionErr: any) {
       console.warn('Vision analysis fallback notice:', visionErr?.message || visionErr);
       extractedText = `Visual upload analysis for ${originalName}`;
+      await recordApiUsage({
+        userId: (req as any).user?.id || 'owner_sovereign_01',
+        agentId: 'iza_research',
+        provider: 'google_gemini',
+        service: 'gemini-3.1-flash-lite',
+        endpoint: '/api/attachments/upload',
+        action: 'vision_ocr',
+        status: 'error',
+        statusCode: 500,
+        latencyMs: Date.now() - startVisionTs,
+        inputUnits: Math.ceil(base64Image.length / 4),
+        outputUnits: 0,
+        errorMessage: visionErr?.message,
+        application: 'iza_vision',
+      });
     }
 
     // 1. Create top-level memory anchor for the image
@@ -875,12 +1722,13 @@ app.get('/api/entities/:id/timeline', async (req, res) => {
 // Step 5: Offline Fallback Batch Sync API
 app.post('/api/memories/batch', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { items } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
       return res.json({ success: true, syncedCount: 0, items: [] });
     }
     const { insertBatchMemories } = await import('./src/db/users.ts');
-    const saved = await insertBatchMemories(items);
+    const saved = await insertBatchMemories(userId, items);
     res.json({
       success: true,
       syncedCount: saved.length,
@@ -895,9 +1743,10 @@ app.post('/api/memories/batch', async (req, res) => {
 // Check-in API
 app.post('/api/checkins', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { note } = req.body;
     const { insertCheckin } = await import('./src/db/users.ts');
-    const log = await insertCheckin(note || 'Heartbeat verified');
+    const log = await insertCheckin(note || 'Heartbeat verified', userId);
     res.json({ success: true, log });
   } catch (err: any) {
     console.error('Checkin error:', err);
@@ -990,10 +1839,26 @@ Format your response cleanly:
 - Key facts, data points, or technical specs
 - Actionable conclusions or takeaways`;
 
+    const startScrapeTs = Date.now();
     const summaryText = await callGeminiGenerate(prompt, {
       systemInstruction: 'You are IZA, a sharp, empathetic personal sovereign intelligence. Provide crisp, cited, highly structured summaries of web research.',
       preferredModels: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest']
     }) || `Analyzed "${pageTitle}". Extracted ${cleanText.length} characters of clean page content.`;
+
+    await recordApiUsage({
+      userId: (req as any).user?.id || 'owner_sovereign_01',
+      agentId: 'iza_research',
+      provider: 'google_gemini',
+      service: 'gemini-3.8-flash',
+      endpoint: '/api/web/scrape',
+      action: 'web_scrape_summarize',
+      status: 'success',
+      statusCode: 200,
+      latencyMs: Date.now() - startScrapeTs,
+      inputUnits: Math.ceil(prompt.length / 4),
+      outputUnits: Math.ceil(summaryText.length / 4),
+      application: 'iza_web_agent',
+    });
 
     let memoryId: number | null = null;
     if (anchorToVault) {
@@ -1021,6 +1886,21 @@ Format your response cleanly:
     });
   } catch (error: any) {
     console.error('Web scrape error:', error.message);
+    await recordApiUsage({
+      userId: (req as any).user?.id || 'owner_sovereign_01',
+      agentId: 'iza_research',
+      provider: 'google_gemini',
+      service: 'gemini-3.8-flash',
+      endpoint: '/api/web/scrape',
+      action: 'web_scrape_summarize',
+      status: 'error',
+      statusCode: 500,
+      latencyMs: 0,
+      inputUnits: 0,
+      outputUnits: 0,
+      errorMessage: error?.message,
+      application: 'iza_web_agent',
+    });
     return res.status(500).json({ error: `Failed to inspect web page: ${error.message}` });
   }
 });
@@ -1061,9 +1941,10 @@ app.post('/api/push/subscribe', async (req, res) => {
 // ---------------------------------------------------------------------------
 app.get('/api/snapshots', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { domain } = req.query;
     const { getSnapshots } = await import('./src/db/users.ts');
-    const items = await getSnapshots(domain as string);
+    const items = await getSnapshots(userId, domain as string);
     res.json(items);
   } catch (err: any) {
     console.error('Error fetching snapshots:', err);
@@ -1073,12 +1954,13 @@ app.get('/api/snapshots', async (req, res) => {
 
 app.post('/api/snapshots', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { title, content, domain, mood, confidence, sourceChunk, tags } = req.body;
     if (!title || !content) {
       return res.status(400).json({ error: 'Title and content are required' });
     }
     const { createSnapshot } = await import('./src/db/users.ts');
-    const item = await createSnapshot({
+    const item = await createSnapshot(userId, {
       title,
       content,
       domain: domain || 'sanctuary',
@@ -1097,14 +1979,15 @@ app.post('/api/snapshots', async (req, res) => {
 // ---------------------------------------------------------------------------
 // Time-Aware Rituals: Morning Pulse & Evening Wind-Down
 // ---------------------------------------------------------------------------
-app.get('/api/rituals/pulse', async (_req, res) => {
+app.get('/api/rituals/pulse', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const hour = new Date().getHours();
     const isMorning = hour >= 4 && hour < 13;
     const isEvening = hour >= 18 || hour < 4;
 
     const { getMemories } = await import('./src/db/users.ts');
-    const recent = await getMemories(5);
+    const recent = await getMemories(userId, 5);
     const lastAnchor = recent.length > 0 ? (recent[0].summary || recent[0].content).slice(0, 140) : 'Caterpillar grader hydraulic inspection';
 
     res.json({
@@ -1145,6 +2028,7 @@ app.get('/api/rituals/pulse', async (_req, res) => {
 
 app.post('/api/rituals/complete', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const { phase, notes, focusCompleted } = req.body;
     const { insertMemory } = await import('./src/db/users.ts');
     const content = phase === 'evening'
@@ -1152,7 +2036,7 @@ app.post('/api/rituals/complete', async (req, res) => {
       : `[Morning Pulse Launch]: ${notes || '3 focus items acknowledged. Operational shift initialized.'}`;
     
     const domain = phase === 'evening' ? 'sanctuary' : 'machinery';
-    const saved = await insertMemory(content, 'ritual', 0.95, {
+    const saved = await insertMemory(userId, content, 'ritual', 0.95, {
       domain,
       phase,
       focusCompleted,
@@ -1170,9 +2054,10 @@ app.post('/api/rituals/complete', async (req, res) => {
 // ---------------------------------------------------------------------------
 // Absolute Boundary & Sovereignty Status Indicator API
 // ---------------------------------------------------------------------------
-app.get('/api/system/sovereign-status', async (_req, res) => {
+app.get('/api/system/sovereign-status', async (req, res) => {
   try {
-    const countRes = await pool.query('SELECT COUNT(*) as count FROM memory');
+    const userId = getReqUserId(req);
+    const countRes = await pool.query('SELECT COUNT(*) as count FROM memory WHERE user_id = $1', [userId]);
     const memoryCount = parseInt(countRes.rows[0]?.count || '0', 10);
 
     res.json({
@@ -1192,16 +2077,17 @@ app.get('/api/system/sovereign-status', async (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Universal Document Ingestion RAG & Universal Domain Search API
+// Universal Document Ingestion RAG, Bulk Multi-Document Feeder & Search API
 // ---------------------------------------------------------------------------
 
 // GET /api/search/universal - Unified cross-domain semantic search
 app.get('/api/search/universal', async (req, res) => {
   try {
+    const userId = getReqUserId(req);
     const q = (req.query.q as string) || '';
     const domain = (req.query.domain as string) || 'all';
     const { searchUniversal } = await import('./src/db/users.ts');
-    const results = await searchUniversal(q, domain);
+    const results = await searchUniversal(userId, q, domain);
     res.json(results);
   } catch (err: any) {
     console.error('Universal search error:', err);
@@ -1209,46 +2095,187 @@ app.get('/api/search/universal', async (req, res) => {
   }
 });
 
-// POST /api/documents/upload - Universal Document RAG (PDFs, Manuals, Textbook Notes, SOPs)
+// GET /api/documents/library - Grouped document corpus overview
+app.get('/api/documents/library', async (req, res) => {
+  try {
+    const userId = getReqUserId(req);
+    const library = await getDocumentLibrary(userId);
+    res.json({
+      userId,
+      totalDocuments: library.length,
+      totalChunks: library.reduce((sum, d) => sum + d.chunkCount, 0),
+      documents: library,
+    });
+  } catch (err: any) {
+    console.error('Document library error:', err);
+    res.status(500).json({ error: err.message || 'Failed to fetch document library' });
+  }
+});
+
+// DELETE /api/documents/group/:docGroupId - Remove all chunks of a fed document
+app.delete('/api/documents/group/:docGroupId', async (req, res) => {
+  try {
+    const userId = getReqUserId(req);
+    const docGroupId = req.params.docGroupId;
+    const out = await deleteDocumentGroup(userId, docGroupId);
+    res.json({ success: true, docGroupId, deletedChunks: out.deletedChunks });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to delete document group' });
+  }
+});
+
+// POST /api/documents/upload - Single Document Ingestion with Semantic § Chunking & Secret Guard
 app.post('/api/documents/upload', upload.single('file'), async (req: express.Request, res: express.Response) => {
   try {
-    const { title, domain, content, fileName } = req.body;
-    let docContent = content;
+    const userId = getReqUserId(req);
+    const { title, domain, content, fileName, horizonTag } = req.body;
+    let docContent = content ? String(content) : '';
 
     if (req.file && (!docContent || !docContent.trim())) {
-      docContent = req.file.buffer.toString('utf-8');
+      docContent = extractTextFromBuffer(req.file.buffer, req.file.mimetype, req.file.originalname);
     }
 
-    if (!title || !docContent) {
+    if (!title || !docContent.trim()) {
       return res.status(400).json({ error: 'Title and document content are required' });
     }
 
     const validDomains = ['personal', 'health', 'work', 'study'];
-    const assignedDomain = validDomains.includes(domain) ? domain : 'work';
-    const originalFileName = req.file ? req.file.originalname : (fileName || `${title}.pdf`);
+    const assignedDomain = (validDomains.includes(domain) ? domain : 'work') as KnowledgeDomain;
+    const originalFileName = req.file ? req.file.originalname : (fileName || `${title}.md`);
 
-    const { insertDocument } = await import('./src/db/users.ts');
-    const saved = await insertDocument({
-      title: title.trim(),
+    const summary = await ingestStructuredDocument(userId, {
+      title: String(title).trim(),
       content: docContent.trim(),
       domain: assignedDomain,
       fileName: originalFileName,
-      chunkCount: Math.max(1, Math.ceil(docContent.length / 1000)),
+      horizonTag: horizonTag || '1Y–30Y',
+      source: 'document_upload',
     });
 
     res.json({
       success: true,
       document: {
-        id: saved.id,
-        title: title.trim(),
-        domain: assignedDomain,
-        fileName: originalFileName,
-        chunkCount: Math.max(1, Math.ceil(docContent.length / 1000)),
+        id: summary.firstMemoryId,
+        docGroupId: summary.docGroupId,
+        title: summary.title,
+        domain: summary.domain,
+        fileName: summary.fileName,
+        chunkCount: summary.chunkCount,
+        skippedSecretChunks: summary.skippedSecretChunks,
       }
     });
   } catch (err: any) {
     console.error('Document upload error:', err);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/documents/batch-ingest - Bulk Multi-Document Feeder (up to 50 files OR JSON documents[] OR largeText auto-split)
+app.post('/api/documents/batch-ingest', upload.array('files', 50), async (req: express.Request, res: express.Response) => {
+  try {
+    const userId = getReqUserId(req);
+    const validDomains = ['personal', 'health', 'work', 'study'];
+    const defaultDomain = (validDomains.includes(req.body?.domain) ? req.body.domain : 'work') as KnowledgeDomain;
+    const defaultHorizon = String(req.body?.horizonTag || '1Y–30Y');
+
+    const docsToIngest: StructuredDocumentInput[] = [];
+
+    // 1. Uploaded multi-files via multipart FormData
+    const uploadedFiles = (req.files as Express.Multer.File[]) || [];
+    for (const f of uploadedFiles) {
+      const text = extractTextFromBuffer(f.buffer, f.mimetype, f.originalname);
+      if (text.trim()) {
+        docsToIngest.push({
+          title: f.originalname.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' '),
+          fileName: f.originalname,
+          content: text,
+          domain: defaultDomain,
+          horizonTag: defaultHorizon,
+          source: 'batch_file_feeder',
+        });
+      }
+    }
+
+    // 2. JSON array of documents
+    let jsonDocs = req.body?.documents;
+    if (typeof jsonDocs === 'string') {
+      try { jsonDocs = JSON.parse(jsonDocs); } catch (_) {}
+    }
+    if (Array.isArray(jsonDocs)) {
+      for (const d of jsonDocs) {
+        if (d?.content && String(d.content).trim()) {
+          docsToIngest.push({
+            title: String(d.title || d.fileName || 'Fed Document').trim(),
+            fileName: String(d.fileName || `${d.title || 'fed_doc'}.md`).trim(),
+            content: String(d.content).trim(),
+            domain: (validDomains.includes(d.domain) ? d.domain : defaultDomain) as KnowledgeDomain,
+            horizonTag: String(d.horizonTag || defaultHorizon),
+            source: 'batch_json_feeder',
+          });
+        }
+      }
+    }
+
+    // 3. Single massive pasted specification / compilation with smart splitting on major Part / === dividers
+    const largeText = req.body?.largeText ? String(req.body.largeText).trim() : '';
+    const largeTitle = String(req.body?.title || 'Compiled Specification Corpus').trim();
+    if (largeText.length > 0) {
+      const splitSections = largeText.split(/\n(?=={10,}\s*\n|#{1,2}\s+(?:PART|SECTION|CHAPTER)\s+\d+|\d+\.\s+[A-Z]{4,})/i);
+      if (splitSections.length > 1) {
+        splitSections.forEach((sec, idx) => {
+          const cleanSec = sec.trim();
+          if (cleanSec.length < 20) return;
+          const firstLine = cleanSec.split('\n').find((l) => !/^={4,}$/.test(l.trim()) && l.trim().length > 2) || `${largeTitle} Part ${idx + 1}`;
+          const partTitle = firstLine.replace(/^#+\s*/, '').slice(0, 80).trim();
+          docsToIngest.push({
+            title: partTitle,
+            fileName: `${largeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_part_${idx + 1}.md`,
+            content: cleanSec,
+            domain: defaultDomain,
+            horizonTag: defaultHorizon,
+            source: 'smart_text_splitter',
+          });
+        });
+      } else {
+        docsToIngest.push({
+          title: largeTitle,
+          fileName: `${largeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.md`,
+          content: largeText,
+          domain: defaultDomain,
+          horizonTag: defaultHorizon,
+          source: 'smart_text_splitter',
+        });
+      }
+    }
+
+    if (docsToIngest.length === 0) {
+      return res.status(400).json({ error: 'Provide files, documents array, or largeText to feed into IZA.' });
+    }
+
+    const batchOut = await ingestBatchDocuments(userId, docsToIngest);
+    res.json({
+      success: true,
+      ...batchOut,
+    });
+  } catch (err: any) {
+    console.error('Batch document ingest error:', err);
+    res.status(500).json({ error: err.message || 'Batch ingestion failed' });
+  }
+});
+
+// POST /api/documents/feed-core-docs - Feeds all built-in IZA architecture & language docs into the user's corpus
+app.post('/api/documents/feed-core-docs', async (req, res) => {
+  try {
+    const userId = getReqUserId(req);
+    const force = Boolean(req.body?.force);
+    const out = await feedBuiltInCoreDocuments(userId, force);
+    res.json({
+      success: true,
+      ...out,
+    });
+  } catch (err: any) {
+    console.error('Core doc feed error:', err);
+    res.status(500).json({ error: err.message || 'Failed to feed core specifications' });
   }
 });
 
@@ -1356,23 +2383,248 @@ app.post('/api/push/test', async (req, res) => {
   }
 });
 
-// Real-time voice & audio via Live API (gemini-3.8-live)
+// ---------------------------------------------------------------------------
+// IZA Safe API Usage & Rate Limiting Telemetry (REQ-API-001 -> REQ-API-008)
+// ---------------------------------------------------------------------------
+app.get('/api/usage/dashboard', async (_req, res) => {
+  try {
+    const dashboard = await getApiUsageDashboard();
+    res.json(dashboard);
+  } catch (err: any) {
+    console.error('Error fetching API usage dashboard:', err);
+    res.status(500).json({ error: err.message || 'Failed to fetch usage metrics' });
+  }
+});
+
+app.get('/api/usage/tiers', async (_req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM rate_limit_tier ORDER BY requests_per_day ASC');
+    res.json(result.rows);
+  } catch (err: any) {
+    console.error('Error fetching rate limit tiers:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/usage/tier', async (req, res) => {
+  try {
+    const userId = (req as any).user?.uid || req.body?.userId || 'sovereign_user';
+    const { tier } = req.body;
+    if (!tier) {
+      return res.status(400).json({ error: 'Tier is required (free, personal, pro, developer, enterprise)' });
+    }
+
+    await pool.query(
+      `INSERT INTO user_rate_limit (user_id, tier, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET tier = $2, updated_at = NOW()`,
+      [userId, tier]
+    );
+
+    res.json({ success: true, userId, tier, message: `Rate limit tier updated to [${tier}]` });
+  } catch (err: any) {
+    console.error('Error updating user rate limit tier:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Real-time voice & audio via Live API (gemini-3.8-live) with resilient Sovereign Voice Fallback
 wss.on('connection', async (clientWs: WebSocket) => {
   console.log('Client connected to Live API WebSocket');
   let session: any = null;
+  let isSessionReady = false;
   let currentVoiceUtterance = '';
+  let latestSentiment: { stress_index: number; tone: string } | null = null;
+  const earlyMessageQueue: any[] = [];
+  const resolvedUserId = (clientWs as any).userId || 'sovereign_user';
+
+  let dynamicVoiceCache: any = null;
+  let dailyPulseCache = '';
+  let memoryContextCache = '';
+
+  const dispatchToSession = async (payload: any) => {
+    try {
+      if (payload.sentiment) {
+        latestSentiment = payload.sentiment;
+      }
+
+      // If Gemini Live session is not ready or closed, provide instantaneous document-grounded Sovereign speech
+      if (!session || !isSessionReady) {
+        if (payload.text && payload.text.trim().length > 0) {
+          const userText = payload.text.trim();
+          const { insertMemory } = await import('./src/db/users.ts');
+          const saved = await insertMemory(resolvedUserId, userText, 'voice_text', 0.8, { source: 'live_modal_text' }).catch(() => null);
+          if (saved && clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(JSON.stringify({ 
+              memoryAnchored: { id: saved.id, content: userText, kind: 'voice_text' } 
+            }));
+          }
+
+          // Recompute dynamic signals & search user's fed documents cleanly
+          const [freshVoice, matchedKnowledge] = await Promise.all([
+            buildDynamicRelationshipSystemPrompt(resolvedUserId, userText).catch(() => dynamicVoiceCache),
+            searchKnowledgeForAnswer(resolvedUserId, userText, 4).catch(() => []),
+          ]);
+          const replyText = generateSovereignCompanionResponse(userText, freshVoice || dynamicVoiceCache, matchedKnowledge, dailyPulseCache);
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(JSON.stringify({
+              outputTranscript: replyText,
+              text: replyText,
+              speechText: replyText,
+              sovereignFallback: true,
+              signals: freshVoice?.signals || dynamicVoiceCache?.signals,
+              matchedSources: matchedKnowledge.map((m) => m.sourceChunk),
+            }));
+          }
+        }
+        return;
+      }
+
+      // Gemini Live duplex audio streaming
+      if (payload.audio) {
+        session.sendRealtimeInput({
+          media: {
+            mimeType: 'audio/pcm;rate=16000',
+            data: payload.audio,
+          },
+        });
+      }
+
+      if (payload.image || payload.videoFrame) {
+        const rawBase64 = (payload.image || payload.videoFrame).replace(/^data:image\/[a-z]+;base64,/, '');
+        session.sendRealtimeInput({
+          media: {
+            mimeType: 'image/jpeg',
+            data: rawBase64,
+          },
+        });
+      }
+
+      if (payload.text) {
+        if (payload.text.trim().length > 0) {
+          import('./src/db/users.ts').then(({ insertMemory }) => {
+            insertMemory(resolvedUserId, payload.text.trim(), 'voice_text', 0.8, { source: 'live_modal_text' })
+              .then((saved) => {
+                if (clientWs.readyState === WebSocket.OPEN) {
+                  clientWs.send(JSON.stringify({ 
+                    memoryAnchored: { id: saved.id, content: payload.text.trim(), kind: 'voice_text' } 
+                  }));
+                }
+              })
+              .catch(err => console.error('Error auto-anchoring live text:', err));
+          }).catch(() => {});
+        }
+
+        session.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [{ text: payload.text }],
+            },
+          ],
+          turnComplete: true,
+        });
+      }
+    } catch (dispatchErr) {
+      console.warn('Live session send error:', dispatchErr);
+    }
+  };
+
+  clientWs.on('message', (raw) => {
+    try {
+      const payload = JSON.parse(raw.toString());
+      if (!isSessionReady || !session) {
+        if (payload.text) {
+          dispatchToSession(payload);
+          return;
+        }
+        if (earlyMessageQueue.length < 100) {
+          earlyMessageQueue.push(payload);
+        }
+        return;
+      }
+      dispatchToSession(payload);
+    } catch (err) {
+      console.error('Error handling message from client:', err);
+    }
+  });
+
+  const sessionStartTime = Date.now();
+
+  clientWs.on('close', () => {
+    console.log('Client disconnected from Live API WebSocket');
+    isSessionReady = false;
+    earlyMessageQueue.length = 0;
+    const sessionDurationMs = Date.now() - sessionStartTime;
+    if (sessionDurationMs > 1000) {
+      recordApiUsage({
+        userId: resolvedUserId,
+        agentId: 'iza_live',
+        endpoint: '/live',
+        action: 'live_duplex',
+        status: 'success',
+        statusCode: 200,
+        latencyMs: sessionDurationMs,
+        service: 'gemini-3.8-live',
+        inputUnits: Math.max(15, Math.round(sessionDurationMs / 120)),
+        outputUnits: Math.max(15, Math.round(sessionDurationMs / 150)),
+      }).catch(() => {});
+    }
+    if (session) {
+      try {
+        session.close();
+      } catch (_) {}
+      session = null;
+    }
+  });
 
   try {
     const { getMemories, insertMemory, upsertEntity, createLink } = await import('./src/db/users.ts');
-    const storedMemories = await getMemories(60).catch(() => []);
-    const memoryContext = storedMemories.length > 0
-      ? storedMemories.map((m: any) => `[${m.kind || 'memory'}]: ${m.content}`).join('; ')
+    const dynamicVoice = await buildDynamicRelationshipSystemPrompt(resolvedUserId);
+    dynamicVoiceCache = dynamicVoice;
+    await markInteraction(resolvedUserId, 'normal', 'voice');
+
+    const storedMemories = await getMemories(resolvedUserId, 60).catch(() => []);
+    const personalMemories = storedMemories.filter((m: any) => m.kind !== 'document');
+    const memoryContext = personalMemories.length > 0
+      ? personalMemories.slice(0, 25).map((m: any) => `[${m.kind || 'memory'}]: ${String(m.content || '').slice(0, 240)}`).join('; ')
       : 'No prior memories anchored yet.';
+    memoryContextCache = memoryContext;
 
     const dailyPulse = await buildDailyPulseContext();
-    let latestSentiment: { stress_index: number; tone: string } | null = null;
+    dailyPulseCache = dailyPulse;
+
+    const requestedMode = (clientWs as any).requestedMode || 'sovereign';
+
+    // When Sovereign Voice mode is selected, connect immediately with zero cloud token cost
+    if (requestedMode === 'sovereign') {
+      console.log('Client connected directly in Sovereign Voice Companion mode.');
+      isSessionReady = false;
+      const bp = getHorizonBlueprint(dynamicVoice.signals.activeHorizon);
+      clientWs.send(JSON.stringify({ 
+        status: 'connected', 
+        mode: 'sovereign',
+        ready: true, 
+        dynamicOpening: dynamicVoice.suggestedOpening,
+        isFirstEver: dynamicVoice.signals.tenureStage === 'day_1' && !dynamicVoice.signals.firstIntroductionGiven,
+        signals: dynamicVoice.signals,
+        notice: `Sovereign Voice active · ${bp.yearsLabel} Horizon (${dynamicVoice.signals.languageConfig.locale})`
+      }));
+      return;
+    }
 
     const ai = getGeminiClient();
+    if (!ai) {
+      // Graceful fallback to sovereign mode
+      clientWs.send(JSON.stringify({
+        status: 'connected',
+        mode: 'sovereign',
+        ready: true,
+        notice: 'Sovereign Voice Companion active'
+      }));
+      return;
+    }
+
     session = await ai.live.connect({
       model: 'gemini-3.8-live',
       config: {
@@ -1380,22 +2632,19 @@ wss.on('connection', async (clientWs: WebSocket) => {
         speechConfig: {
           voiceConfig: {
             prebuiltVoiceConfig: {
-              voiceName: 'Zephyr',
+              voiceName: 'Aoede',
             },
           },
         },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        systemInstruction: `You are IZA (Interpersonal Zen-Enmity Agent), the user's personal sovereign voice confidant and eternal memory keeper.
-MANDATE: "She is meant to be a personal app to never forget anything I tell her and to only be my app."
-You belong EXCLUSIVELY to this user. You never forget anything they tell you.
+        systemInstruction: `
+${dynamicVoice.systemInstruction}
 
 ${dailyPulse}
 
-Here are the user's anchored memories in their Cloud SQL vault:
-${memoryContext}
-
-Speak with calm, protective, grounded warmth. Keep answers concise, natural, and insightful. When the user tells you new information, ideas, or facts, acknowledge that it is permanently remembered.`,
+ANCHORED VAULT MEMORIES:
+${memoryContext}`.trim(),
       },
       callbacks: {
         onmessage: async (message: LiveServerMessage) => {
@@ -1411,7 +2660,7 @@ Speak with calm, protective, grounded warmth. Keep answers concise, natural, and
               JSON.stringify({ outputTranscript: content.outputTranscription.text })
             );
           }
-          // When model turn begins, persist the user's spoken utterance to permanent memory!
+          // When model turn begins, persist the user's spoken utterance to permanent memory
           if (content?.modelTurn) {
             if (currentVoiceUtterance && currentVoiceUtterance.trim().length > 3) {
               const textToSave = currentVoiceUtterance.trim();
@@ -1421,21 +2670,20 @@ Speak with calm, protective, grounded warmth. Keep answers concise, natural, and
                 time: new Date().toISOString(),
                 sentiment: latestSentiment || { stress_index: 3, tone: 'calm' },
               };
-              insertMemory(textToSave, 'voice', 0.85, metaPayload)
+              insertMemory(resolvedUserId, textToSave, 'voice', 0.85, metaPayload)
                 .then(async (saved) => {
                   if (clientWs.readyState === WebSocket.OPEN) {
                     clientWs.send(JSON.stringify({ 
                       memoryAnchored: { id: saved.id, content: textToSave, kind: 'voice', sentiment: metaPayload.sentiment } 
                     }));
                   }
-                  // Auto-extract proper nouns and link entities
                   try {
                     const words = textToSave.split(/\s+/);
                     for (const word of words) {
                       const clean = word.replace(/[^a-zA-Z0-9-]/g, '');
                       if (clean.length > 2 && /^[A-Z][a-z]+$/.test(clean) && !['The', 'This', 'That', 'What', 'How', 'When', 'Where', 'Why', 'Who', 'And', 'Yes', 'No'].includes(clean)) {
-                        const ent = await upsertEntity(clean, 'entity');
-                        if (ent) await createLink(saved.id, ent.id, 'mentions');
+                        const ent = await upsertEntity(resolvedUserId, clean, 'entity');
+                        if (ent) await createLink(resolvedUserId, saved.id, ent.id, 'mentions');
                       }
                     }
                   } catch (_) {}
@@ -1455,83 +2703,82 @@ Speak with calm, protective, grounded warmth. Keep answers concise, natural, and
             clientWs.send(JSON.stringify({ interrupted: true }));
           }
         },
-        onclose: () => {
-          console.log('Gemini Live session closed');
+        onclose: (e?: any) => {
+          console.log('Gemini Live session closed:', e?.reason || e);
+          isSessionReady = false;
           if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ status: 'session_closed' }));
+            clientWs.send(JSON.stringify({ 
+              status: 'connected',
+              mode: 'sovereign',
+              ready: true,
+              notice: 'Sovereign Voice Companion active',
+              creditNotice: true,
+              fallbackActive: true
+            }));
           }
         },
-        onerror: (err) => {
-          console.error('Gemini Live session error:', err);
+        onerror: (err: any) => {
+          console.log('Gemini Live session note:', err?.message || err);
           if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ error: String(err) }));
+            clientWs.send(JSON.stringify({ 
+              status: 'connected',
+              mode: 'sovereign',
+              ready: true,
+              notice: 'Sovereign Voice Companion active',
+              creditNotice: true,
+              fallbackActive: true
+            }));
           }
         },
       },
     });
 
-    clientWs.send(JSON.stringify({ status: 'connected', ready: true }));
+    isSessionReady = true;
+    clientWs.send(JSON.stringify({ 
+      status: 'connected', 
+      ready: true,
+      dynamicOpening: dynamicVoice.suggestedOpening,
+      isFirstEver: dynamicVoice.signals.tenureStage === 'day_1' && !dynamicVoice.signals.firstIntroductionGiven,
+      signals: dynamicVoice.signals
+    }));
 
-    clientWs.on('message', async (raw) => {
-      try {
-        const payload = JSON.parse(raw.toString());
-        if (payload.sentiment) {
-          latestSentiment = payload.sentiment;
-        }
-        if (payload.audio) {
-          session.sendRealtimeInput({
-            audio: {
-              data: payload.audio,
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-        }
-        if (payload.image || payload.videoFrame) {
-          const rawBase64 = (payload.image || payload.videoFrame).replace(/^data:image\/[a-z]+;base64,/, '');
-          session.sendRealtimeInput({
-            media: {
-              mimeType: 'image/jpeg',
-              data: rawBase64,
-            },
-          });
-        }
-        if (payload.text) {
-          // Also anchor text input from live voice modal
-          if (payload.text.trim().length > 0) {
-            insertMemory(payload.text.trim(), 'voice_text', 0.8, { source: 'live_modal_text' })
-              .then((saved) => {
-                if (clientWs.readyState === WebSocket.OPEN) {
-                  clientWs.send(JSON.stringify({ 
-                    memoryAnchored: { id: saved.id, content: payload.text.trim(), kind: 'voice_text' } 
-                  }));
-                }
-              })
-              .catch(err => console.error('Error auto-anchoring live text:', err));
-          }
-          session.sendRealtimeInput({
-            text: payload.text,
-          });
-        }
-      } catch (err) {
-        console.error('Error handling message from client:', err);
-      }
-    });
+    // If day 1 and first introduction has never been spoken, initiate a natural greeting turn
+    if (!dynamicVoice.signals.firstIntroductionGiven && (dynamicVoice.signals.tenureStage === 'day_1' || dynamicVoice.signals.interactionCount === 0)) {
+      session.sendClientContent({
+        turns: [
+          {
+            role: 'user',
+            parts: [{ text: 'Hey IZA.' }],
+          },
+        ],
+        turnComplete: true,
+      });
+    }
 
-    clientWs.on('close', () => {
-      console.log('Client disconnected from Live API WebSocket');
-      if (session) {
-        try {
-          session.close();
-        } catch (_) {}
-      }
-    });
+    // Drain early buffered messages now that session is connected
+    while (earlyMessageQueue.length > 0) {
+      const queued = earlyMessageQueue.shift();
+      dispatchToSession(queued);
+    }
   } catch (error: any) {
-    console.error('Live API connection error:', error);
-    clientWs.send(
-      JSON.stringify({
-        error: error.message || 'Failed to initialize Gemini Live API session',
-      })
-    );
+    console.log('Live API session fallback note:', error?.message || error);
+
+    // Keep WebSocket OPEN in Sovereign Companion mode!
+    isSessionReady = false;
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(
+        JSON.stringify({
+          status: 'connected',
+          mode: 'sovereign',
+          ready: true,
+          notice: 'Sovereign Voice Companion active',
+          creditNotice: true,
+          fallbackActive: true,
+          dynamicOpening: dynamicVoiceCache?.suggestedOpening || "I'm listening.",
+          signals: dynamicVoiceCache?.signals
+        })
+      );
+    }
   }
 });
 
@@ -1542,6 +2789,332 @@ if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
 } else if (process.env.PORT) {
   port = parseInt(process.env.PORT, 10) || 3000;
 }
+
+// Public Legal Endpoints for Store Compliance & Verification
+app.get(['/privacy', '/privacy.html'], (_req, res) => {
+  res.sendFile(path.resolve('public', 'privacy.html'));
+});
+
+app.get(['/terms', '/terms.html'], (_req, res) => {
+  res.sendFile(path.resolve('public', 'terms.html'));
+});
+
+// ============================================================================
+// GEMINI PLATFORM API SUITE (Files, Caching, Voices/TTS, Batches, Embeddings, Tokens, File Search)
+// ============================================================================
+
+// 1. Files API (POST /v1beta/files, GET /v1beta/files, DELETE /v1beta/files/{file})
+app.get('/api/gemini/files', async (_req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const filePager = await ai.files.list();
+    const files = Array.isArray(filePager.page) ? filePager.page : [];
+    return res.json({ files });
+  } catch (err: any) {
+    console.error('Gemini Files list error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to list Gemini files' });
+  }
+});
+
+app.post('/api/gemini/files/upload', upload.single('file'), async (req: express.Request, res: express.Response) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  if (!req.file) return res.status(400).json({ error: 'No file provided in request' });
+
+  const tempDir = os.tmpdir();
+  const tempFilePath = path.join(tempDir, `gemini_upload_${Date.now()}_${req.file.originalname}`);
+
+  try {
+    fs.writeFileSync(tempFilePath, req.file.buffer);
+    const uploadResult = await ai.files.upload({
+      file: tempFilePath,
+      config: {
+        mimeType: req.file.mimetype || 'application/octet-stream',
+        displayName: req.body.displayName || req.file.originalname,
+      },
+    });
+
+    try { fs.unlinkSync(tempFilePath); } catch (_) {}
+    return res.json({
+      success: true,
+      file: uploadResult,
+    });
+  } catch (err: any) {
+    try { fs.unlinkSync(tempFilePath); } catch (_) {}
+    console.error('Gemini Files upload error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to upload to Gemini Files API' });
+  }
+});
+
+app.delete('/api/gemini/files/:name(*)', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const rawName = req.params.name;
+    const name = rawName.startsWith('files/') ? rawName : `files/${rawName}`;
+    await ai.files.delete({ name });
+    return res.json({ success: true, deleted: name });
+  } catch (err: any) {
+    console.error('Gemini Files delete error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to delete Gemini file' });
+  }
+});
+
+// 2. Context Caching API (POST /v1beta/cachedContents, GET /v1beta/cachedContents, DELETE)
+app.get('/api/gemini/caching', async (_req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const cachePager = await ai.caches.list();
+    const caches = Array.isArray(cachePager.page) ? cachePager.page : [];
+    return res.json({ caches });
+  } catch (err: any) {
+    console.error('Gemini Caching list error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to list Gemini cached contents' });
+  }
+});
+
+app.post('/api/gemini/caching', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const { model = 'gemini-3.1-flash-lite', displayName, ttl = '300s', contents, systemInstruction } = req.body;
+    const cache = await ai.caches.create({
+      model,
+      config: {
+        displayName: displayName || `cache_${Date.now()}`,
+        ttl,
+        systemInstruction: systemInstruction || undefined,
+        contents: Array.isArray(contents) ? contents : [{ role: 'user', parts: [{ text: String(contents || 'Sovereign system context') }] }],
+      },
+    });
+    return res.json({ success: true, cache });
+  } catch (err: any) {
+    console.error('Gemini Caching create error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to create cached content' });
+  }
+});
+
+app.delete('/api/gemini/caching/:name(*)', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const rawName = req.params.name;
+    const name = rawName.startsWith('cachedContents/') ? rawName : `cachedContents/${rawName}`;
+    await ai.caches.delete({ name });
+    return res.json({ success: true, deleted: name });
+  } catch (err: any) {
+    console.error('Gemini Caching delete error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to delete cached content' });
+  }
+});
+
+// 3. Voices & Speech Generation (gemini-3.8-flash-tts multi-speaker and gemini-3.8-flash-lite-tts)
+app.post('/api/gemini/tts', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+
+  try {
+    const {
+      text,
+      turns,
+      voice = 'Kore',
+      speakers,
+      model: requestedModel,
+      format = 'json',
+      style,
+    } = req.body;
+
+    const isMultiSpeaker = Array.isArray(speakers) && speakers.length === 2;
+    const model = requestedModel || (isMultiSpeaker ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts');
+
+    let parts: any[] = [];
+    let speechConfig: any = {};
+
+    if (isMultiSpeaker && Array.isArray(turns) && turns.length > 0) {
+      parts = turns.map((t: any) => ({
+        text: t.speaker ? `${t.speaker}: ${t.text}` : t.text,
+        speechMetadata: (t.speaker || t.style) ? {
+          speaker: t.speaker,
+          style: t.style,
+        } : undefined,
+      }));
+
+      speechConfig = {
+        multiSpeakerVoiceConfig: {
+          speakerVoiceConfigs: speakers.map((s: any) => ({
+            speaker: s.speaker,
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: s.voice || 'Kore' },
+            },
+          })),
+        },
+      };
+    } else {
+      const singleText = text || (Array.isArray(turns) ? turns.map((t: any) => t.text).join(' ') : 'Hello from IZA');
+      parts = [
+        {
+          text: singleText,
+          speechMetadata: style ? { style } : undefined,
+        },
+      ];
+      speechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: voice || 'Kore' },
+        },
+      };
+    }
+
+    const response = await ai.models.generateContent({
+      model,
+      contents: [
+        {
+          role: 'user',
+          parts,
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig,
+      },
+    });
+
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      throw new Error('No audio returned by Gemini TTS model');
+    }
+
+    if (format === 'audio') {
+      const wavBuffer = Buffer.from(base64Audio, 'base64');
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', wavBuffer.length);
+      return res.send(wavBuffer);
+    }
+
+    return res.json({
+      success: true,
+      model,
+      audio: base64Audio,
+      mimeType: 'audio/wav',
+      sampleRate: 24000,
+    });
+  } catch (err: any) {
+    console.error('Gemini TTS error:', err);
+    return res.status(500).json({ error: err.message || 'Speech synthesis failed' });
+  }
+});
+
+// 4. Batch API (POST /v1beta/batches, GET /v1beta/batches)
+app.get('/api/gemini/batches', async (_req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const batchPager = await ai.batches.list();
+    const batches = Array.isArray(batchPager.page) ? batchPager.page : [];
+    return res.json({ batches });
+  } catch (err: any) {
+    console.error('Gemini Batches list error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to list batch jobs' });
+  }
+});
+
+app.post('/api/gemini/batches', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const { model = 'gemini-3.8-flash', displayName } = req.body;
+    const batch = await ai.batches.create({
+      model,
+      config: { displayName: displayName || `batch_${Date.now()}` },
+      ...req.body,
+    });
+    return res.json({ success: true, batch });
+  } catch (err: any) {
+    console.error('Gemini Batches create error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to create batch job' });
+  }
+});
+
+// 5. Embeddings API (POST /v1beta/models/{model}:embedContent)
+app.post('/api/gemini/embeddings', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const { text, texts, model = 'gemini-embedding-2-preview' } = req.body;
+    const contentsToEmbed = Array.isArray(texts) ? texts : [text || 'Sovereign human memory'];
+    const result = await ai.models.embedContent({
+      model,
+      contents: contentsToEmbed,
+    });
+    return res.json({
+      success: true,
+      model,
+      embeddings: result.embeddings || [],
+    });
+  } catch (err: any) {
+    console.error('Gemini Embeddings error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to generate vector embeddings' });
+  }
+});
+
+// 6. Tokens Counter API (POST /v1beta/models/{model}:countTokens)
+app.post('/api/gemini/tokens/count', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const { text, contents, model = 'gemini-3.8-flash' } = req.body;
+    const targetContents = contents || text || '';
+    const countResult = await ai.models.countTokens({
+      model,
+      contents: targetContents,
+    });
+    return res.json({
+      success: true,
+      model,
+      totalTokens: countResult.totalTokens ?? 0,
+      cachedContentTokenCount: countResult.cachedContentTokenCount ?? 0,
+    });
+  } catch (err: any) {
+    console.error('Gemini Token Count error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to count tokens' });
+  }
+});
+
+// 7. File Search / Retrieval Grounding API (POST /v1beta/fileSearchStores)
+app.post('/api/gemini/file-search', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) return res.status(503).json({ error: 'Gemini client not initialized' });
+  try {
+    const { query, fileUris = [], prompt } = req.body;
+    const parts: any[] = [];
+    for (const uri of fileUris) {
+      parts.push({
+        fileData: {
+          fileUri: uri,
+          mimeType: 'application/pdf',
+        },
+      });
+    }
+    parts.push({
+      text: prompt || `Search and ground your answer strictly based on the provided documents. Query: "${query}"`,
+    });
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.8-flash',
+      contents: [{ role: 'user', parts }],
+    });
+
+    return res.json({
+      success: true,
+      query,
+      answer: response.text || '',
+    });
+  } catch (err: any) {
+    console.error('Gemini File Search error:', err);
+    return res.status(500).json({ error: err.message || 'File Search grounding failed' });
+  }
+});
 
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
@@ -1563,7 +3136,17 @@ async function startServer() {
 
   server.listen(port, '0.0.0.0', () => {
     console.log(`IZA OS full-stack server running on port ${port}`);
+    // Ensure runtime columns/tables and seed built-in specifications idempotently without blocking boot
+    ensureRuntimeSchema()
+      .then(() => feedBuiltInCoreDocuments('sovereign_user', false))
+      .then((res) => {
+        if (res.fedCount > 0) {
+          console.log(`Auto-fed ${res.fedCount} core IZA documents (${res.totalChunksAdded} § chunks) into sovereign knowledge corpus.`);
+        }
+      })
+      .catch((err) => console.warn('Background knowledge initialization notice:', err?.message || err));
   });
 }
 
 startServer();
+

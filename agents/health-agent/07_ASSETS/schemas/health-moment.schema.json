@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org",
+  "title": "HealthMomentStructuredData",
+  "type": "object",
+  "properties": {
+    "category": {
+      "type": "string",
+      "enum": ["reflection", "symptom_log", "medication_note", "appointment", "vital_entry"]
+    },
+    "reported_by": { "type": "string", "const": "user" },
+    "requires_private_context": { "type": "boolean", "default": true },
+    "allow_voice_surface": { "type": "boolean", "default": false }
+  },
+  "required": ["category", "reported_by"]
+}
