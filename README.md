@@ -1,8 +1,3 @@
-Here is a complete, production-ready `README.md` for your GitHub repository, structured specifically around the new **IZA LIFE** design system, security architecture, and multi-domain capabilities.
-
----
-
-```markdown
 # 🌿 IZA LIFE — Sovereign Personal Life Assistant
 
 > **"Anything captured becomes a Moment. IZA connects your life."**
@@ -27,13 +22,10 @@ Here is a complete, production-ready `README.md` for your GitHub repository, str
 
 IZA LIFE eliminates dense telemetry bars and complex multi-tab headers in favor of a **5-button permanent bottom control bar**:
 
-
-```
-
-┌──────────────────────────────────────────────────────────┐
-│  [ 🌿 IZA ]   [ 🔍 Recall ]   [ ＋ ]   [ 👥 People ]   [ 👤 Me ] │
-└──────────────────────────────────────────────────────────┘
-
+```text
+┌──────────────────────────────────────────────────────────────────┐
+│  [ 🌿 IZA ]   [ 🔍 Recall ]   [ ＋ ]   [ 👥 People ]   [ 👤 Me ]  │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ### 1. 🌿 IZA (Home)
@@ -75,52 +67,44 @@ Tapping the glowing mint aqua **`＋`** button opens a clean sheet with **four c
 * **Native Wrappers:** Capacitor 8 (`iOS` & `Android`) with native biometrics and camera/microphone access.
 * **Backend:** Node.js, Express, TypeScript, WebSocket (`ws`).
 * **Database / Vector Engine:** PostgreSQL + `pgvector` (768-dimensional embeddings via `text-embedding-004`).
-* **AI Core:** Gemini 3.8 Flash, Gemini Live WebSocket API.
+* **AI Core:** Gemini Flash & Gemini Live WebSocket API.
 
 ---
 
 ## 🚀 Quickstart & Local Setup
 
 ### 1. Prerequisites
-* Node.js v18+ 
+* Node.js v18+
 * PostgreSQL with `pgvector` extension enabled
 * Gemini API Key
 
 ### 2. Installation
 ```bash
 # Clone the repository
-git clone [https://github.com/your-username/iza-life.git](https://github.com/your-username/iza-life.git)
-cd iza-life
+git clone https://github.com/Ohh-iamG/IZA.git
+cd IZA
 
 # Install dependencies
 npm install
 
 # Environment Configuration
 cp .env.example .env
-
 ```
 
 ### 3. Database Migration
-
-```sql
--- Enable vector extension
-CREATE EXTENSION IF NOT EXISTS vector;
-
--- Apply schema
+```bash
+# Enable the pgvector extension and apply the database schema
+psql -U your_user -d iza_db -c "CREATE EXTENSION IF NOT EXISTS vector;"
 psql -U your_user -d iza_db -f schema.sql
-
 ```
 
 ### 4. Running the Application
-
 ```bash
 # Run backend server & Vite dev bundle concurrently
 npm run dev
-
 ```
 
 ### 5. Building Native Apps (Capacitor)
-
 ```bash
 # Build Vite web production assets
 npm run build
@@ -131,7 +115,6 @@ npx cap sync
 # Open in Xcode or Android Studio
 npx cap open ios
 npx cap open android
-
 ```
 
 ---
@@ -140,4 +123,3 @@ npx cap open android
 
 Proprietary & Sovereign — Built for **EARTH—I PTY LTD**.
 
-```
