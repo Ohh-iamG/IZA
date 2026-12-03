@@ -1,0 +1,15 @@
+{
+  "agent_id": "iza.health",
+  "allowed_tools": [
+    "recall_health_candidates",
+    "authorise_memory_use",
+    "propose_health_moment",
+    "log_memory_revision",
+    "fetch_authorised_care_circle"
+  ],
+  "prohibited_tools": [
+    "vault_decrypt",
+    "delete_memory_cascade",
+    "external_web_broadcast"
+  ]
+}
